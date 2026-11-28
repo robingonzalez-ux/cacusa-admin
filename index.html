@@ -7017,75 +7017,248 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
   );
 }
 
-// ── New Order Modal ────────────────────────────────────────────────────────
-function NewOrderModal({ open, onClose, onSave }) {
-  const [form, setForm] = useState({ nombre: '', telefono: '', ciudad: '', pago: 'Transferencia bancaria', notas: '', prodNombre: '', prodPersonal: '', prodPrecio: '', pagado: false });
+// ── Nuevo pedido manual (wave 2) ─────────────────────────────────────────────
+// Antes: una sola línea de texto libre (sin stock, "Pieza manual (texto libre)" encabezaba Más
+// vendidos), sin correo y la dirección en un solo campo "Ciudad, País". Ahora, pensado para el
+// teléfono: varias líneas buscadas en el catálogo (nombre o código, con foto), cantidad y precio
+// editables; una línea a mano sigue siendo posible pero queda marcada (no descuenta stock ni cuenta
+// en Más vendidos); clienta con WhatsApp y correo opcional; idioma; dirección por partes; envío,
+// descuento, método de pago y "Ya recibí el pago"; totales en vivo. Se manda con v: 2 a
+// /order/manual: el Worker valida los ids contra el catálogo, recalcula los totales, descuenta el
+// stock por el mismo camino que la tienda y manda el correo de confirmación solo si se pidió.
+// Con un Worker viejo (sin v: 2) igual funciona: guarda las líneas con su id (y descuenta), el total
+// que calculó el panel y — ojo — manda el correo siempre que haya un correo válido.
+const NO_EMAIL_RE = /^[^\s@<>"',;:\\]+@[^\s@<>"',;:\\]+\.[a-z]{2,}$/i;
+const NO_PAGOS = ['Transferencia bancaria', 'Zelle', 'PayPal Friends and Family', 'Square (tarjeta de crédito)', 'Square (tarjeta de débito)', 'Efectivo (entrega local)', 'WhatsApp Pay'];
+const NO_PAISES = ['Ecuador', 'Estados Unidos'];
+let _noLineSeq = 0;
+function noMoney(v) { const n = parseFloat(String(v == null ? '' : v).replace(',', '.')); return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN; }
+function newOrderTotals(lines, envio, descuento) {
+  const subtotal = Math.round(lines.reduce((s, l) => s + (noMoney(l.price) || 0) * (Number(l.qty) || 0), 0) * 100) / 100;
+  const env = Math.max(0, noMoney(envio) || 0), desc = Math.max(0, noMoney(descuento) || 0);
+  return { subtotal, envio: env, descuento: desc, total: Math.round((subtotal + env - desc) * 100) / 100 };
+}
+const NO_BLANK = () => ({ nombre: '', telefono: '', email: '', notify: true, idioma: 'es', pais: 'Ecuador', estado: '', ciudad: '', zip: '', direccion: '', apto: '', envio: '', descuento: '', pago: NO_PAGOS[0], pagado: false, notas: '' });
+function NewOrderModal({ open, onClose, onSave, products = [], stock }) {
+  const mobile = useIsMobile();
+  const [form, setForm] = useState(NO_BLANK);
+  const [lines, setLines] = useState([]);
+  const [q, setQ] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const [tried, setTried] = useState(false);
+  const searchRef = useRef(null);
   if (!open) return null;
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
-  const inp = { border: '1.5px solid #e0e0e0', borderRadius: 10, padding: '9px 13px', fontSize: 13, width: '100%', outline: 'none', fontFamily: 'inherit', boxSizing: 'border-box' };
-  // Diseño usa placeholder como única guía visual — labels visualmente ocultos
-  // para lectores de pantalla, sin cambiar el look actual (ver auditoría a11y).
-  const srOnly = { position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0,0,0,0)', whiteSpace: 'nowrap', border: 0 };
-  const submit = e => {
-    e.preventDefault();
-    const order = {
-      id: Date.now(), fecha: new Date().toISOString(),
-      cliente: { nombre: form.nombre, telefono: form.telefono, ciudad: form.ciudad },
-      productos: form.prodNombre ? [{ name: form.prodNombre, personalization: form.prodPersonal, price: Number(form.prodPrecio) || 0 }] : [],
-      total: Number(form.prodPrecio) || 0,
-      pago: form.pago, estado: 'Nuevo', notas: form.notas,
-      pagoEstado: form.pagado ? 'recibido' : 'pendiente'
-    };
-    onSave(order);
-    setForm({ nombre: '', telefono: '', ciudad: '', pago: 'Transferencia bancaria', notas: '', prodNombre: '', prodPersonal: '', prodPrecio: '', pagado: false });
-    onClose();
+  const lbl = { display: 'block', fontSize: 12, fontWeight: 700, color: '#5B4A63', marginBottom: 4 };
+  const inp = { border: '1.5px solid #E5DDEA', borderRadius: 10, padding: '0 12px', height: 44, fontSize: 16, width: '100%', outline: 'none', fontFamily: 'inherit', boxSizing: 'border-box', background: 'white', color: '#1A1118' };
+  const sec = { fontWeight: 800, fontSize: 11, color: '#7A6B85', letterSpacing: '.08em', textTransform: 'uppercase', margin: '18px 0 8px' };
+  const byId = new Map(products.map(p => [String(p.id), p]));
+  const results = q.trim() ? products.filter(p => productMatchesSearch(p, q)).sort((a, b) => (b.available !== false) - (a.available !== false)).slice(0, 8) : [];
+  const addProduct = p => {
+    setLines(ls => {
+      const i = ls.findIndex(l => !l.manual && String(l.id) === String(p.id));
+      if (i >= 0) return ls.map((l, j) => j === i ? { ...l, qty: (Number(l.qty) || 0) + 1 } : l);
+      const price = promoIsActive(p) ? Number(p.promo.price) : Number(p.price);
+      return [...ls, { key: 'l' + (++_noLineSeq), id: String(p.id), name: p.name || '', price: Number.isFinite(price) ? String(price) : '', qty: 1, personalization: '' }];
+    });
+    setQ('');
+    setTimeout(() => searchRef.current && searchRef.current.focus(), 0);
   };
+  const addManual = () => setLines(ls => [...ls, { key: 'l' + (++_noLineSeq), manual: true, name: '', price: '', qty: 1, personalization: '' }]);
+  const setLine = (key, k, v) => setLines(ls => ls.map(l => l.key === key ? { ...l, [k]: v } : l));
+  const qtyStep = (key, d) => setLines(ls => ls.map(l => l.key === key ? { ...l, qty: Math.max(1, Math.min(99, (Number(l.qty) || 1) + d)) } : l));
+  const removeLine = key => setLines(ls => ls.filter(l => l.key !== key));
+  const t = newOrderTotals(lines, form.envio, form.descuento);
+  const emailOk = NO_EMAIL_RE.test(form.email.trim());
+  const problems = [];
+  if (!lines.length) problems.push('Agrega al menos una pieza.');
+  lines.forEach((l, i) => {
+    if (l.manual && !String(l.name).trim()) problems.push('Línea ' + (i + 1) + ': escribe qué pieza es.');
+    if (!(noMoney(l.price) >= 0)) problems.push('Línea ' + (i + 1) + ': falta el precio.');
+    if (!(Number.isInteger(Number(l.qty)) && Number(l.qty) >= 1 && Number(l.qty) <= 99)) problems.push('Línea ' + (i + 1) + ': cantidad de 1 a 99.');
+  });
+  if (!form.nombre.trim()) problems.push('Falta el nombre de la clienta.');
+  if (!form.telefono.trim()) problems.push('Falta el WhatsApp o teléfono.');
+  if (form.email.trim() && !emailOk) problems.push('El correo no es válido (o déjalo vacío).');
+  if (!form.pais.trim() || !form.ciudad.trim()) problems.push('Faltan el país y la ciudad.');
+  if (t.descuento > t.subtotal + t.envio) problems.push('El descuento es mayor que el pedido.');
+  const reset = () => { setForm(NO_BLANK()); setLines([]); setQ(''); setErr(''); setTried(false); };
+  const submit = async e => {
+    e.preventDefault();
+    setTried(true);
+    if (problems.length || saving) return;
+    const order = {
+      v: 2,
+      cliente: { nombre: form.nombre.trim(), telefono: form.telefono.trim(), email: form.email.trim(), idioma: form.idioma,
+        pais: form.pais.trim(), estado: form.estado.trim(), ciudad: form.ciudad.trim(), zip: form.zip.trim(), direccion: form.direccion.trim(), apto: form.apto.trim() },
+      productos: lines.map(l => l.manual
+        ? { manual: true, name: String(l.name).trim(), price: noMoney(l.price), qty: Number(l.qty), personalization: String(l.personalization || '').trim() }
+        : { id: l.id, name: l.name, price: noMoney(l.price), qty: Number(l.qty), personalization: String(l.personalization || '').trim() }),
+      subtotal: t.subtotal, envio: t.envio, descuento: t.descuento, total: t.total,
+      pago: form.pago, pagoEstado: form.pagado ? 'recibido' : 'pendiente', notas: form.notas.trim(),
+      notifyEmail: !!(emailOk && form.notify),
+    };
+    setSaving(true); setErr('');
+    try { await onSave(order); reset(); onClose(); }
+    catch (er) { setErr((er && er.message) || 'No se pudo guardar el pedido.'); }
+    setSaving(false);
+  };
+  const seg = on => ({ flex: 1, minHeight: 44, borderRadius: 10, border: on ? '1.5px solid #9B5DE5' : '1.5px solid #E5DDEA', background: on ? '#F1EAFB' : 'white', color: on ? '#5B3F8A' : '#5B4A63', fontWeight: 800, fontSize: 14 });
+  const stepBtn = { width: 36, height: 36, borderRadius: 10, border: '1.5px solid #E5DDEA', background: 'white', color: '#5B3F8A', fontSize: 18, fontWeight: 800, lineHeight: 1, flexShrink: 0 };
   return (
-    <Modal onClose={onClose} labelledBy="newOrderModalTitle"
-      overlayStyle={{ background: 'rgba(0,0,0,0.5)', zIndex: 300 }}
-      boxStyle={{ maxWidth: 440, maxHeight: '90vh', overflowY: 'auto' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-          <div id="newOrderModalTitle" style={{ fontWeight: 800, fontSize: 18, color: '#1A1118' }}>Nuevo pedido manual</div>
-          <button onClick={onClose} aria-label="Cerrar" style={{ width: 32, height: 32, borderRadius: '50%', background: '#F9F5F7', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#7A6880', border: 'none', cursor: 'pointer', fontSize: 16 }}>✕</button>
+    <Modal onClose={() => !saving && onClose()} labelledBy="newOrderModalTitle" closeOnOverlayClick={false}
+      overlayStyle={mobile ? { padding: 0, alignItems: 'stretch', zIndex: 300 } : { background: 'rgba(0,0,0,0.5)', zIndex: 300 }}
+      boxStyle={{ maxWidth: 560, padding: 0, display: 'flex', flexDirection: 'column', borderRadius: mobile ? 0 : 20, height: mobile ? '100%' : 'auto', maxHeight: mobile ? '100%' : '92vh', overflow: 'hidden' }}>
+      <form onSubmit={submit} noValidate data-testid="newOrderModal" style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: mobile ? '12px 16px' : '18px 22px 10px', borderBottom: '1px solid #F0EAF3' }}>
+          <h2 id="newOrderModalTitle" style={{ fontWeight: 800, fontSize: 18, color: '#1A1118' }}>Nuevo pedido manual</h2>
+          <button type="button" onClick={onClose} disabled={saving} aria-label="Cerrar" style={{ width: 44, height: 44, borderRadius: '50%', background: '#F3EFF5', color: '#5B4A63', fontSize: 16, flexShrink: 0 }}>✕</button>
         </div>
-        <form onSubmit={submit}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontWeight: 700, fontSize: 11, color: '#7A6B85', letterSpacing: 1 }}>DATOS DEL CLIENTE</div>
-            <label htmlFor="noNombre" style={srOnly}>Nombre completo</label>
-            <input id="noNombre" required placeholder="Nombre completo *" value={form.nombre} onChange={e => set('nombre', e.target.value)} style={inp} />
-            <label htmlFor="noTelefono" style={srOnly}>WhatsApp / Teléfono</label>
-            <input id="noTelefono" required placeholder="WhatsApp / Teléfono *" value={form.telefono} onChange={e => set('telefono', e.target.value)} style={inp} />
-            <label htmlFor="noCiudad" style={srOnly}>Ciudad, País</label>
-            <input id="noCiudad" required placeholder="Ciudad, País *" value={form.ciudad} onChange={e => set('ciudad', e.target.value)} style={inp} />
-            <label htmlFor="noPago" style={srOnly}>Método de pago</label>
-            <select id="noPago" value={form.pago} onChange={e => set('pago', e.target.value)} style={{ ...inp, cursor: 'pointer' }}>
-              <option>Transferencia bancaria</option>
-              <option>Zelle</option>
-              <option>PayPal Friends and Family</option>
-              <option>Square (tarjeta de crédito)</option>
-              <option>Square (tarjeta de débito)</option>
-              <option>Efectivo (entrega local)</option>
-              <option>WhatsApp Pay</option>
-            </select>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 44, fontSize: 13, color: '#1A1118', cursor: 'pointer' }}>
-              <input type="checkbox" data-testid="noPagado" checked={form.pagado} onChange={e => set('pagado', e.target.checked)} style={{ width: 20, height: 20, accentColor: '#9B5DE5' }} />
-              Ya recibí el pago
-            </label>
-            <div style={{ fontWeight: 700, fontSize: 11, color: '#7A6B85', letterSpacing: 1, marginTop: 4 }}>PRODUCTO</div>
-            <label htmlFor="noProdNombre" style={srOnly}>Nombre del producto</label>
-            <input id="noProdNombre" placeholder="Nombre del producto" value={form.prodNombre} onChange={e => set('prodNombre', e.target.value)} style={inp} />
-            <label htmlFor="noProdPersonal" style={srOnly}>Personalización</label>
-            <input id="noProdPersonal" placeholder="Personalización (nombre, talla...)" value={form.prodPersonal} onChange={e => set('prodPersonal', e.target.value)} style={inp} />
-            <label htmlFor="noProdPrecio" style={srOnly}>Precio</label>
-            <input id="noProdPrecio" type="number" placeholder="Precio $" value={form.prodPrecio} onChange={e => set('prodPrecio', e.target.value)} style={inp} />
-            <div style={{ fontWeight: 700, fontSize: 11, color: '#7A6B85', letterSpacing: 1, marginTop: 4 }}>NOTAS</div>
-            <label htmlFor="noNotas" style={srOnly}>Notas adicionales</label>
-            <textarea id="noNotas" placeholder="Notas adicionales..." value={form.notas} onChange={e => set('notas', e.target.value)} rows={3} style={{ ...inp, resize: 'vertical' }} />
-            <button type="submit" style={{ background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', borderRadius: 99, padding: '12px', fontWeight: 700, fontSize: 14, border: 'none', cursor: 'pointer', marginTop: 4 }}>
-              Guardar pedido
-            </button>
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: mobile ? '4px 16px 16px' : '4px 22px 18px' }}>
+          {/* ── Piezas ── */}
+          <div style={sec}>Piezas</div>
+          <label htmlFor="noSearch" style={SR_ONLY}>Buscar pieza por nombre o código</label>
+          <input id="noSearch" ref={searchRef} type="search" data-testid="noSearch" value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nombre o código (AN001)…" autoComplete="off" style={inp} />
+          {results.length > 0 && (
+            <ul data-testid="noResults" aria-label="Resultados del catálogo" style={{ listStyle: 'none', margin: '6px 0 0', padding: 0, border: '1px solid #F0EAF3', borderRadius: 12, overflow: 'hidden' }}>
+              {results.map(p => {
+                const sq = stockOf(stock, p.id), img = productImageUrl(p);
+                return (
+                  <li key={p.id}>
+                    <button type="button" data-testid="noResult" onClick={() => addProduct(p)} aria-label={'Agregar ' + p.name + (p.sku ? ' (' + normalizeSku(p.sku) + ')' : '')}
+                      style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', minHeight: 56, padding: '6px 10px', background: 'white', borderBottom: '1px solid #F5F0F7', textAlign: 'left', fontFamily: 'inherit' }}>
+                      {img ? <img src={img} alt="" style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover', flexShrink: 0 }} /> : <span aria-hidden="true" style={{ width: 44, height: 44, borderRadius: 8, background: '#F3EFF5', color: '#9B5DE5', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>◇</span>}
+                      <span style={{ flex: 1, minWidth: 0 }}>
+                        <span style={{ display: 'block', fontSize: 14, fontWeight: 700, color: '#1A1118', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                        <span style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, color: '#7A6880' }}><SkuChip sku={normalizeSku(p.sku)} />{fmtUsd(promoIsActive(p) ? p.promo.price : p.price)} · {sq > 0 ? 'quedan ' + sq : 'agotada'}{p.available === false ? ' · pausada' : ''}</span>
+                      </span>
+                      <span aria-hidden="true" style={{ fontSize: 20, color: '#C0336E', fontWeight: 800, flexShrink: 0 }}>+</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {q.trim() && !results.length && <div role="status" style={{ fontSize: 12, color: '#7A6880', marginTop: 6 }}>Ninguna pieza del catálogo coincide. Puedes agregarla como línea a mano.</div>}
+          <div data-testid="noLines" style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+            {lines.map((l, i) => {
+              const cp = l.manual ? null : byId.get(String(l.id));
+              const img = cp ? productImageUrl(cp) : '';
+              const sq = cp ? stockOf(stock, cp.id) : null;
+              const over = cp && Number(l.qty) > sq;
+              return (
+                <div key={l.key} data-testid="noLine" data-manual={l.manual ? '1' : '0'} style={{ background: l.manual ? '#FFFBEB' : '#FAF7FB', border: '1px solid ' + (l.manual ? '#FDE68A' : '#F0EAF3'), borderRadius: 12, padding: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {l.manual
+                      ? <span aria-hidden="true" style={{ width: 44, height: 44, borderRadius: 8, background: '#FEF3C7', color: '#92400E', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontWeight: 800 }}>✧</span>
+                      : img ? <img src={img} alt="" style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover', flexShrink: 0 }} /> : <span aria-hidden="true" style={{ width: 44, height: 44, borderRadius: 8, background: '#F3EFF5', flexShrink: 0 }} />}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      {l.manual ? (
+                        <>
+                          <label htmlFor={'noLineName-' + l.key} style={SR_ONLY}>Pieza (texto libre), línea {i + 1}</label>
+                          <input id={'noLineName-' + l.key} value={l.name} onChange={e => setLine(l.key, 'name', e.target.value)} placeholder="¿Qué pieza es?" style={{ ...inp, height: 40 }} />
+                          <span data-testid="noManualTag" style={{ display: 'inline-block', marginTop: 4, fontSize: 11, fontWeight: 800, color: '#92400E' }}>Texto libre · no descuenta stock ni cuenta en Más vendidos</span>
+                        </>
+                      ) : (
+                        <>
+                          <span style={{ display: 'block', fontSize: 14, fontWeight: 700, color: '#1A1118', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
+                          <span style={{ fontSize: 12, color: over ? '#92400E' : '#7A6880' }}><SkuChip sku={normalizeSku(cp && cp.sku)} /> {over ? 'Solo quedan ' + sq + ': se venderá sin stock' : 'quedan ' + sq}</span>
+                        </>
+                      )}
+                    </div>
+                    <button type="button" onClick={() => removeLine(l.key)} aria-label={'Quitar línea ' + (i + 1) + (l.name ? ' (' + l.name + ')' : '')} style={{ width: 36, height: 36, borderRadius: '50%', background: '#FEE2E2', color: '#B91C1C', fontSize: 13, flexShrink: 0 }}>✕</button>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                    <div role="group" aria-label={'Cantidad, línea ' + (i + 1)} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <button type="button" onClick={() => qtyStep(l.key, -1)} aria-label="Una menos" style={stepBtn}>−</button>
+                      <label htmlFor={'noQty-' + l.key} style={SR_ONLY}>Cantidad</label>
+                      <input id={'noQty-' + l.key} data-testid="noQty" type="number" inputMode="numeric" min={1} max={99} value={l.qty} onChange={e => setLine(l.key, 'qty', e.target.value === '' ? '' : Math.floor(Number(e.target.value)))} style={{ ...inp, width: 56, height: 36, padding: '0 6px', textAlign: 'center' }} />
+                      <button type="button" onClick={() => qtyStep(l.key, 1)} aria-label="Una más" style={stepBtn}>+</button>
+                    </div>
+                    <label htmlFor={'noPrice-' + l.key} style={{ fontSize: 12, color: '#5B4A63', fontWeight: 700, marginLeft: 'auto' }}>Precio $</label>
+                    <input id={'noPrice-' + l.key} data-testid="noPrice" type="number" inputMode="decimal" min={0} step="0.01" value={l.price} onChange={e => setLine(l.key, 'price', e.target.value)} style={{ ...inp, width: 90, height: 36, padding: '0 8px' }} />
+                  </div>
+                  <label htmlFor={'noPers-' + l.key} style={SR_ONLY}>Personalización, línea {i + 1}</label>
+                  <input id={'noPers-' + l.key} value={l.personalization} onChange={e => setLine(l.key, 'personalization', e.target.value)} placeholder="Personalización (opcional: nombre, talla…)" style={{ ...inp, height: 38, fontSize: 14, marginTop: 8 }} />
+                </div>
+              );
+            })}
           </div>
-        </form>
+          <button type="button" data-testid="noAddManual" onClick={addManual} style={{ marginTop: 8, width: '100%', minHeight: 44, borderRadius: 12, border: '1.5px dashed #D9C9EE', background: 'white', color: '#5B3F8A', fontWeight: 700, fontSize: 13 }}>+ Línea a mano (pieza que no está en el catálogo)</button>
+
+          {/* ── Clienta ── */}
+          <div style={sec}>Clienta</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div><label htmlFor="noNombre" style={lbl}>Nombre completo *</label><input id="noNombre" value={form.nombre} onChange={e => set('nombre', e.target.value)} autoComplete="off" style={inp} /></div>
+            <div><label htmlFor="noTelefono" style={lbl}>WhatsApp / teléfono *</label><input id="noTelefono" type="tel" inputMode="tel" value={form.telefono} onChange={e => set('telefono', e.target.value)} placeholder="+593 99 123 4567" autoComplete="off" style={inp} /></div>
+            <div>
+              <label htmlFor="noEmail" style={lbl}>Correo (opcional)</label>
+              <input id="noEmail" type="email" inputMode="email" value={form.email} onChange={e => set('email', e.target.value)} placeholder="nombre@correo.com" autoComplete="off" aria-invalid={!!form.email.trim() && !emailOk} style={{ ...inp, borderColor: form.email.trim() && !emailOk ? '#F87171' : '#E5DDEA' }} />
+              {emailOk && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 44, fontSize: 13, color: '#1A1118', cursor: 'pointer' }}>
+                  <input type="checkbox" data-testid="noNotify" checked={form.notify} onChange={e => set('notify', e.target.checked)} style={{ width: 20, height: 20, accentColor: '#9B5DE5' }} />
+                  Enviarle el correo de confirmación del pedido
+                </label>
+              )}
+            </div>
+            <div>
+              <div id="noIdiomaLbl" style={lbl}>Idioma de la clienta</div>
+              <div role="group" aria-labelledby="noIdiomaLbl" style={{ display: 'flex', gap: 8 }}>
+                <button type="button" aria-pressed={form.idioma === 'es'} onClick={() => set('idioma', 'es')} style={seg(form.idioma === 'es')}>Español</button>
+                <button type="button" aria-pressed={form.idioma === 'en'} onClick={() => set('idioma', 'en')} style={seg(form.idioma === 'en')}>English</button>
+              </div>
+            </div>
+          </div>
+
+          {/* ── Dirección ── */}
+          <div style={sec}>Dirección de envío</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label htmlFor="noPais" style={lbl}>País *</label>
+              <input id="noPais" list="noPaisList" value={form.pais} onChange={e => set('pais', e.target.value)} autoComplete="off" style={inp} />
+              <datalist id="noPaisList">{NO_PAISES.map(p => <option key={p} value={p} />)}</datalist>
+            </div>
+            <div><label htmlFor="noEstado" style={lbl}>{/estados unidos|usa|^us$/i.test(form.pais.trim()) ? 'Estado' : 'Provincia / estado'}</label><input id="noEstado" value={form.estado} onChange={e => set('estado', e.target.value)} autoComplete="off" style={inp} /></div>
+            <div><label htmlFor="noCiudad" style={lbl}>Ciudad *</label><input id="noCiudad" value={form.ciudad} onChange={e => set('ciudad', e.target.value)} autoComplete="off" style={inp} /></div>
+            <div style={{ gridColumn: '1 / -1' }}><label htmlFor="noDir" style={lbl}>Dirección (línea 1)</label><input id="noDir" value={form.direccion} onChange={e => set('direccion', e.target.value)} placeholder="Calle, número" autoComplete="off" style={inp} /></div>
+            <div><label htmlFor="noApto" style={lbl}>Línea 2</label><input id="noApto" value={form.apto} onChange={e => set('apto', e.target.value)} placeholder="Apto, referencia" autoComplete="off" style={inp} /></div>
+            <div><label htmlFor="noZip" style={lbl}>ZIP / código postal</label><input id="noZip" value={form.zip} onChange={e => set('zip', e.target.value)} inputMode="numeric" autoComplete="off" style={inp} /></div>
+          </div>
+
+          {/* ── Pago ── */}
+          <div style={sec}>Pago</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div><label htmlFor="noEnvio" style={lbl}>Envío $</label><input id="noEnvio" data-testid="noEnvio" type="number" inputMode="decimal" min={0} step="0.01" value={form.envio} onChange={e => set('envio', e.target.value)} placeholder="0" style={inp} /></div>
+            <div><label htmlFor="noDesc" style={lbl}>Descuento $</label><input id="noDesc" data-testid="noDesc" type="number" inputMode="decimal" min={0} step="0.01" value={form.descuento} onChange={e => set('descuento', e.target.value)} placeholder="0" style={inp} /></div>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label htmlFor="noPago" style={lbl}>Método de pago</label>
+              <select id="noPago" value={form.pago} onChange={e => set('pago', e.target.value)} style={{ ...inp, cursor: 'pointer' }}>{NO_PAGOS.map(p => <option key={p}>{p}</option>)}</select>
+            </div>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 48, fontSize: 14, fontWeight: 700, color: '#1A1118', cursor: 'pointer', marginTop: 4 }}>
+            <input type="checkbox" data-testid="noPagado" checked={form.pagado} onChange={e => set('pagado', e.target.checked)} style={{ width: 22, height: 22, accentColor: '#9B5DE5' }} />
+            Ya recibí el pago
+          </label>
+          <label htmlFor="noNotas" style={lbl}>Notas</label>
+          <textarea id="noNotas" value={form.notas} onChange={e => set('notas', e.target.value)} rows={2} style={{ ...inp, height: 'auto', padding: '10px 12px', resize: 'vertical' }} />
+        </div>
+
+        {/* ── Totales + guardar (siempre a la vista) ── */}
+        <div style={{ borderTop: '1px solid #F0EAF3', padding: mobile ? '10px 16px calc(10px + env(safe-area-inset-bottom))' : '12px 22px 18px', background: 'white' }}>
+          <div data-testid="noTotals" style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 12px', fontSize: 12, color: '#5B4A63', marginBottom: 8 }}>
+            <span>Subtotal <b data-testid="noSubtotal">{fmtUsd(t.subtotal)}</b></span>
+            {t.envio > 0 && <span>Envío <b>{fmtUsd(t.envio)}</b></span>}
+            {t.descuento > 0 && <span>Descuento <b>−{fmtUsd(t.descuento)}</b></span>}
+            <span style={{ marginLeft: 'auto', fontSize: 16, fontWeight: 800, color: '#C0336E' }}>Total <span data-testid="noTotal">{fmtUsd(t.total)}</span></span>
+          </div>
+          {tried && problems.length > 0 && <div role="alert" data-testid="noProblems" style={{ fontSize: 12, color: '#B91C1C', marginBottom: 8 }}>{problems.join(' ')}</div>}
+          {err && <div role="alert" data-testid="noErr" style={{ fontSize: 12, color: '#B91C1C', marginBottom: 8 }}>{err}</div>}
+          <button type="submit" data-testid="noSave" disabled={saving} style={{ width: '100%', minHeight: 48, background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', borderRadius: 99, fontWeight: 800, fontSize: 15, border: 'none', cursor: saving ? 'default' : 'pointer', opacity: saving ? .7 : 1 }}>
+            {saving ? 'Guardando…' : 'Guardar pedido · ' + fmtUsd(t.total)}
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }
@@ -10112,11 +10285,15 @@ function computeSales(orders, products, now = new Date(), rangeDays = 30) {
     if (orderChannel(o) === 'lovers') continue;
     for (const l of (o.productos || [])) {
       if (!l) continue;
-      const cp = l.id != null && !l.isCombo ? byId.get(String(l.id)) : null;
-      const key = cp ? 'p:' + cp.id : l.isCombo ? 'c:' + l.id : 'n:' + String(l.name || '').trim().toLowerCase();
+      const cp = l.id != null && !l.isCombo && !l.manual ? byId.get(String(l.id)) : null;
       const qty = lineQty(l), rev = linePrice(l) * qty;
-      const e = prodMap.get(key) || { key, name: (cp && cp.name) || l.name || 'Sin nombre', sku: cp ? normalizeSku(cp.sku) : '', img: cp ? productImageUrl(cp) : '', units: 0, revenue: 0 };
-      e.units += qty; e.revenue += rev; prodMap.set(key, e);
+      // Wave 2: las líneas de texto libre (pedido manual) no entran en "Más vendidos": antes
+      // "Pieza manual (texto libre)" encabezaba la lista. Sí cuentan en ingresos y categorías.
+      if (cp || l.isCombo) {
+        const key = cp ? 'p:' + cp.id : 'c:' + l.id;
+        const e = prodMap.get(key) || { key, name: (cp && cp.name) || l.name || 'Sin nombre', sku: cp ? normalizeSku(cp.sku) : '', img: cp ? productImageUrl(cp) : '', units: 0, revenue: 0 };
+        e.units += qty; e.revenue += rev; prodMap.set(key, e);
+      }
       const cat = cp ? (cp.category || 'Sin categoría') : l.isCombo ? 'Combos' : 'Sin categoría (línea manual)';
       const c = catMap.get(cat) || { cat, units: 0, revenue: 0 };
       c.units += qty; c.revenue += rev; catMap.set(cat, c);
@@ -10220,7 +10397,7 @@ function SalesTab({ orders, products }) {
   );
   const maxCat = Math.max(0, ...s.categories.map(c => c.revenue));
   const topList = (title, list, field) => (
-    <div style={MGMT_CARD}>
+    <div style={MGMT_CARD} data-testid={'salesTop-' + field}>
       <div style={MGMT_H}>{title}</div>
       {!list.length ? <div style={{ fontSize: 12, color: '#7A6880' }}>Sin ventas en este rango.</div> : (
         <ol style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -12509,10 +12686,19 @@ function App() {
           </Modal>
         )}
         {showNtfyModal && <NtfyModal token={session.token} onClose={() => setShowNtfyModal(false)} />}
-        {showOrderModal && <NewOrderModal open={showOrderModal} onClose={() => setShowOrderModal(false)} onSave={o => {
-          apiOrderManual(session.token, o)
-            .then(res => setOrders(prev => [res.order || o, ...prev]))
-            .catch(e => { console.warn('order manual:', e); setSyncMsg('❌ No se pudo guardar el pedido: ' + e.message); });
+        {showOrderModal && <NewOrderModal open={showOrderModal} products={products} stock={stock} onClose={() => setShowOrderModal(false)} onSave={async o => {
+          // Wave 2: se espera la respuesta para mostrar en el modal lo que rechace el Worker (id fuera del
+          // catálogo, correo inválido…). El pedido que vuelve trae los totales y el stock ya descontado.
+          let res;
+          try { res = await apiOrderManual(session.token, o); }
+          catch (e) { if (e && e.status === 401) sessionExpired(); throw e; }
+          const saved = res.order || o;
+          setOrders(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
+          setOpenOrders(s => { const n = new Set(s); n.add(saved.id); return n; });
+          if ((o.productos || []).some(l => l.id)) setTimeout(loadStock, 800);
+          const over = res.stockOversold && Object.keys(res.stockOversold).length;
+          setSyncMsg('✓ Pedido guardado' + (saved.numero ? ' #' + saved.numero : '') + ' · ' + fmtUsd(saved.total) + (res.emailQueued ? ' · se le envió el correo de confirmación' : '') + (over ? ' · ojo: alguna pieza se vendió sin stock' : ''));
+          setTimeout(() => setSyncMsg(m => (m && m.startsWith('✓ Pedido guardado') ? '' : m)), 8000);
         }} />}
         {showModal && <ProductModal product={editProduct} token={session.token} categories={categories} materials={materials} fbSurcharges={fbSurcharges} fbMarkets={fbMarkets} allProducts={products} skuSeq={skuSeq} onSave={saveProduct} onClose={() => { setShowModal(false); setEditProd(null); }}
           stockQty={editProduct ? (pendingStock[String(editProduct.id)] != null ? pendingStock[String(editProduct.id)] : stockOf(stock, editProduct.id)) : undefined} costInfo={editProduct ? costs[String(editProduct.id)] : undefined} margin={margin}
