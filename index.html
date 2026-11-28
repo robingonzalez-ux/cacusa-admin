@@ -1805,8 +1805,10 @@ function prePublishWarnings({ products, baseProds, stock, pendingStock, pieceIte
     if (ref && ref.median > 0 && (price > 2 * ref.median || price < 0.5 * ref.median)) w.push(`Precio $${price} lejos de las piezas ${ref.by} (mediana $${Math.round(ref.median)} de ${ref.n}).`);
     const qty = pendingStock && pendingStock[id] != null ? pendingStock[id] : (stock && Number.isInteger(stock[id]) ? stock[id] : null);
     if (isNew && qty === 0) w.push('Producto nuevo con stock 0 (saldrá agotado).');
+    // La sugerencia de medidas sola no abre el diálogo para una pieza ya publicada (cada cambio de
+    // precio de un anillo lo abriría): sale en las nuevas y, en las demás, junto a otros avisos.
     const ms = measureSuggestion(p);
-    if (ms) w.push(ms);
+    if (ms && (isNew || w.length)) w.push(ms);
     if (w.length) out.push({ p, isNew, warnings: w });
   }
   return out;
@@ -12159,7 +12161,9 @@ function App() {
     else if (key === 'new') { go('products'); openNewProduct(); }
     else if (key === 'addpiece') {
       setOrdersView('active'); setLoteOnly(false); setLoversMissingOnly(false); setHistSearch('');
-      setOrdersHint('Elige el pedido y toca "+ Agregar pieza" para cargarla con la etiqueta QR, el código o una foto. Los pedidos de Lovers y los creados en el panel lo permiten.');
+      // Wave 2: las tarjetas son compactas — se abren las que admiten piezas y siguen por preparar.
+      setOpenOrders(s => { const n = new Set(s); orders.forEach(o => { if (!o.archivado && orderAllowsPieceLoad(o) && PREP_STATES.includes(o.estado || 'Nuevo')) n.add(o.id); }); return n; });
+      setOrdersHint('Elige el pedido y toca "+ Agregar pieza" para cargarla con la etiqueta QR, el código o una foto. Los pedidos de Lovers y los creados en el panel lo permiten (ya quedan abiertos).');
       go('orders');
     }
     else if (key === 'enroll') openEnroll();
