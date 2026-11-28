@@ -1753,6 +1753,43 @@ function referencePrice(p, products, pieceItems) {
   return null;
 }
 // → [{ p, isNew, warnings: [texto] }] solo de los productos nuevos o cambiados que tienen algo.
+// ── Medidas del producto (wave 2) ──
+// Campos opcionales que la tienda muestra en la ficha: largo (cm, número), medida (texto corto,
+// "2 cm" o "ancho 4 mm") y talla (texto: "7" o "ajustable"). Se guardan en data/products.json con el
+// publicar de siempre. Por categoría se muestran los que aplican (anillos → talla; cadenas, pulseras
+// → largo; aretes → medida), pero siempre se pueden ver y llenar todos.
+const MEASURE_KEYS = ['talla', 'largo', 'medida'];
+const MEASURE_LABEL = { talla: 'Talla', largo: 'Largo (cm)', medida: 'Medida' };
+const MEASURE_HINT = { talla: 'Ej.: 7 o ajustable', largo: 'Ej.: 45', medida: 'Ej.: 2 cm o ancho 4 mm' };
+function measureFieldsFor(category) {
+  const c = deaccent(String(category || '')).toLowerCase();
+  if (/anillo|ring/.test(c)) return ['talla', 'medida'];
+  if (/cadena|collar|pulsera|tobillera|hombre|pareja|chain|bracelet|necklace/.test(c)) return ['largo', 'medida'];
+  return ['medida'];
+}
+// Normaliza lo que escribió la persona: largo → número > 0 (coma decimal aceptada) o nada;
+// medida/talla → texto recortado (máx. 40) o nada. Devuelve {campo: valor | undefined}.
+function cleanMeasures(src) {
+  const out = {};
+  const l = String(src.largo == null ? '' : src.largo).trim().replace(',', '.');
+  const ln = l === '' ? NaN : Number(l);
+  out.largo = Number.isFinite(ln) && ln > 0 && ln <= 500 ? Math.round(ln * 10) / 10 : undefined;
+  for (const k of ['medida', 'talla']) { const v = String(src[k] == null ? '' : src[k]).replace(/\s+/g, ' ').trim().slice(0, 40); out[k] = v || undefined; }
+  return out;
+}
+function measureIsBad(k, v) {
+  if (k !== 'largo') return false;
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return false;
+  const n = Number(s.replace(',', '.'));
+  return !(Number.isFinite(n) && n > 0 && n <= 500);
+}
+function measureSuggestion(p) {
+  const need = measureFieldsFor(p.category)[0];
+  if (need === 'talla' && !String(p.talla || '').trim()) return 'Sugerencia: anota la talla (ej. "7" o "ajustable") para que la clienta sepa si le queda.';
+  if (need === 'largo' && !(Number(p.largo) > 0)) return 'Sugerencia: anota el largo en cm para que la clienta sepa cómo le queda.';
+  return '';
+}
 function prePublishWarnings({ products, baseProds, stock, pendingStock, pieceItems }) {
   const out = [];
   for (const p of products || []) {
@@ -1768,6 +1805,8 @@ function prePublishWarnings({ products, baseProds, stock, pendingStock, pieceIte
     if (ref && ref.median > 0 && (price > 2 * ref.median || price < 0.5 * ref.median)) w.push(`Precio $${price} lejos de las piezas ${ref.by} (mediana $${Math.round(ref.median)} de ${ref.n}).`);
     const qty = pendingStock && pendingStock[id] != null ? pendingStock[id] : (stock && Number.isInteger(stock[id]) ? stock[id] : null);
     if (isNew && qty === 0) w.push('Producto nuevo con stock 0 (saldrá agotado).');
+    const ms = measureSuggestion(p);
+    if (ms) w.push(ms);
     if (w.length) out.push({ p, isNew, warnings: w });
   }
   return out;
@@ -2455,6 +2494,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
   const [costDraft, setCostDraft] = useState(initCost);
   const [qWarn, setQWarn] = useState(null); // aviso de calidad de la foto recién elegida
   const [dictNote, setDictNote] = useState('');
+  const [showAllMeasures, setShowAllMeasures] = useState(false);
   // Al abrir "Nuevo producto" se precarga el reconocimiento en segundo plano (misma precarga que
   // Pedidos: una vez por sesión, nunca con Ahorro de datos), así "Sugerir datos" responde rápido.
   useEffect(() => { if (isNew) prewarmRecognition(allProducts); }, []);
@@ -2719,6 +2759,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       surcharge: !!form.surcharge,
       market,
       promo,
+      ...cleanMeasures(form),
       _stock: stockChanged ? Number(stockDraft) : undefined,
       _cost: costDraft.trim() !== initCost ? (costDraft.trim() === '' ? null : Number(costDraft)) : undefined
     });
@@ -2948,6 +2989,29 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
               {mats.map(m => <option key={m}>{m}</option>)}
             </select>
           </div>
+          {(() => {
+            // Medidas (wave 2): las de la categoría + las que ya tengan valor; "Ver todas" muestra las 3.
+            const rel = measureFieldsFor(form.category);
+            const keys = showAllMeasures ? MEASURE_KEYS : MEASURE_KEYS.filter(k => rel.includes(k) || String(form[k] == null ? '' : form[k]).trim());
+            return (
+              <div data-testid="pmMeasures" style={{ gridColumn: '1 / -1', background: '#FAF7FB', borderRadius: 12, padding: '10px 12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 800, color: '#5B4A63' }}>Medidas (opcional)</span>
+                  {keys.length < MEASURE_KEYS.length && <button type="button" data-testid="pmMeasuresAll" onClick={() => setShowAllMeasures(true)} style={{ minHeight: 32, fontSize: 12, fontWeight: 700, color: '#5B3F8A', textDecoration: 'underline' }}>Ver todas</button>}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(120px,1fr))', gap: 8 }}>
+                  {keys.map(k => (
+                    <div key={k}>
+                      <label htmlFor={'pm-' + k} style={lbl}>{MEASURE_LABEL[k]}</label>
+                      <input id={'pm-' + k} data-testid={'pm-' + k} value={form[k] == null ? '' : form[k]} onChange={e => set(k, e.target.value)} placeholder={MEASURE_HINT[k]}
+                        inputMode={k === 'largo' ? 'decimal' : 'text'} maxLength={40} aria-invalid={measureIsBad(k, form[k])} style={{ ...inp, borderColor: measureIsBad(k, form[k]) ? '#F87171' : undefined }} />
+                      {measureIsBad(k, form[k]) && <span role="alert" style={{ fontSize: 11, color: '#B91C1C' }}>Escribe solo el número en cm (ej. 45).</span>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
           <div>
             <label htmlFor="pmTag" style={lbl}>Etiqueta</label>
             <select id="pmTag" value={form.tag || ''} onChange={e => set('tag', e.target.value || null)} style={inp}>
@@ -10900,7 +10964,7 @@ function PackingSlipView({ orders, products, onClose }) {
 // empieza cuando se publica.
 const BULK_ACTIONS = [
   ['price', 'Cambiar precio'], ['promo', 'Poner oferta'], ['unpromo', 'Quitar oferta'],
-  ['category', 'Cambiar categoría'], ['available', 'Activar / pausar'], ['stock', 'Fijar stock'],
+  ['category', 'Cambiar categoría'], ['available', 'Activar / pausar'], ['stock', 'Fijar stock'], ['measure', 'Medidas'],
 ];
 function bulkRound(x, mode) {
   if (mode === '00') return Math.round(x);
@@ -10921,6 +10985,8 @@ function computeBulk(action, prm, products, stock) {
   }
   if (action === 'category' && !prm.category) globalErr = 'Elige la categoría.';
   if (action === 'stock' && !(Number.isInteger(num(prm.qty)) && num(prm.qty) >= 0 && num(prm.qty) <= 9999)) globalErr = 'El stock es un entero de 0 a 9999.';
+  if (action === 'measure' && !MEASURE_KEYS.includes(prm.mkey)) globalErr = 'Elige qué medida cambias.';
+  if (action === 'measure' && !globalErr && measureIsBad(prm.mkey, prm.mval)) globalErr = 'El largo es un número en cm (ej. 45).';
   const rows = products.map(p => {
     const price = Number(p.price);
     const row = { p, before: '', after: '', patch: null, skip: '' };
@@ -10964,6 +11030,13 @@ function computeBulk(action, prm, products, stock) {
       row.before = cur == null ? '?' : String(cur); row.after = String(q);
       if (cur === q) { row.skip = 'Sin cambio'; return row; }
       row.patch = { stock: q };
+    } else if (action === 'measure') {
+      const k = prm.mkey, nv = cleanMeasures({ [k]: prm.mval })[k];
+      const show = v => (v == null || v === '' ? '—' : String(v) + (k === 'largo' ? ' cm' : ''));
+      row.before = show(p[k]); row.after = nv == null ? 'sin ' + MEASURE_LABEL[k].toLowerCase().replace(' (cm)', '') : show(nv);
+      const cur = p[k] == null || p[k] === '' ? undefined : (k === 'largo' ? Number(p[k]) : String(p[k]));
+      if (cur === nv) { row.skip = 'Sin cambio'; return row; }
+      row.patch = { [k]: nv };
     }
     return row;
   });
@@ -10971,7 +11044,7 @@ function computeBulk(action, prm, products, stock) {
 }
 function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onClose }) {
   const [action, setAction] = useState('price');
-  const [prm, setPrm] = useState({ kind: 'pct', amount: '', round: 'none', label: 'Oferta', endsAt: '', category: '', available: 'active', qty: '' });
+  const [prm, setPrm] = useState({ kind: 'pct', amount: '', round: 'none', label: 'Oferta', endsAt: '', category: '', available: 'active', qty: '', mkey: 'talla', mval: '' });
   const [progress, setProgress] = useState(null); // stock: { done, total, failed: [] , finished }
   const set = (k, v) => setPrm(x => ({ ...x, [k]: v }));
   const res = computeBulk(action, prm, products, stock);
@@ -11069,6 +11142,18 @@ function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onCl
           <input id="bulkQty" type="number" min="0" max="9999" step="1" inputMode="numeric" value={prm.qty} onChange={e => set('qty', e.target.value)} disabled={busy} style={{ ...inp, maxWidth: 160 }} />
           <div role="note" style={{ fontSize: 12, color: '#92400E', background: '#FEF3C7', borderRadius: 8, padding: '6px 10px', marginTop: 8 }}>
             El stock se guarda al instante en el servidor al confirmar (no espera a "Publicar cambios") y la tienda lo usa enseguida.
+          </div>
+        </div>
+      )}
+      {action === 'measure' && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 10, marginBottom: 10 }}>
+          <div>
+            <label htmlFor="bulkMKey" style={lbl}>Medida</label>
+            <select id="bulkMKey" data-testid="bulkMKey" value={prm.mkey} onChange={e => set('mkey', e.target.value)} style={inp}>{MEASURE_KEYS.map(k => <option key={k} value={k}>{MEASURE_LABEL[k]}</option>)}</select>
+          </div>
+          <div>
+            <label htmlFor="bulkMVal" style={lbl}>Valor para todas (vacío = quitarla)</label>
+            <input id="bulkMVal" data-testid="bulkMVal" value={prm.mval} onChange={e => set('mval', e.target.value)} placeholder={MEASURE_HINT[prm.mkey]} inputMode={prm.mkey === 'largo' ? 'decimal' : 'text'} maxLength={40} style={inp} />
           </div>
         </div>
       )}
