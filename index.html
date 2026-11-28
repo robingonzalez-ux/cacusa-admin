@@ -3359,7 +3359,7 @@ function UspsNotifyStatus({ order, token }) {
 // ese día), a diferencia de la cotización USPS, que sí es por pedido. El servidor ya
 // es idempotente por fecha (apretar 2 veces el mismo día devuelve la misma
 // confirmación), así que acá no hace falta ningún guard extra del lado del cliente.
-function PickupTodayButton({ token }) {
+function PickupTodayButton({ token, asItem }) {
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState(null);
   // 21 oct (pickup-3): primero pregunta qué pedidos de hoy tienen tracking de USPS (incluidos los
@@ -3391,13 +3391,14 @@ function PickupTodayButton({ token }) {
   };
   return (
     <div>
-      <button onClick={request} disabled={busy}
-        style={{ padding: '10px 20px', background: '#F3EFF5', color: '#5B4A63', borderRadius: 99, fontWeight: 700, fontSize: 13, border: 'none', cursor: busy ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
-        {busy ? 'Pidiendo…' : '📬 Pedir recolección de hoy'}
+      <button type="button" onClick={request} disabled={busy} data-testid="pickupBtn"
+        style={asItem ? { ...SHEET_ITEM, opacity: busy ? .7 : 1 } : { padding: '10px 20px', background: '#F3EFF5', color: '#5B4A63', borderRadius: 99, fontWeight: 700, fontSize: 13, border: 'none', cursor: busy ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
+        {asItem && <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>}
+        <span style={{ flex: asItem ? 1 : undefined }}>{busy ? 'Pidiendo…' : 'Pedir recolección de hoy'}{asItem && <span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>El cartero pasa y se lleva los paquetes con tracking de hoy</span>}</span>
       </button>
       {msg && (
         <div role={msg.ok ? 'status' : 'alert'} aria-live={msg.ok ? 'polite' : 'assertive'}
-          style={{ marginTop: 8, fontSize: 12, color: msg.ok ? '#166534' : '#DC2626', maxWidth: 260 }}>
+          style={{ marginTop: 8, fontSize: 12, color: msg.ok ? '#166534' : '#DC2626', maxWidth: asItem ? 'none' : 260 }}>
           {msg.text}
         </div>
       )}
@@ -3442,24 +3443,30 @@ function cnsTrackingRows(text) {
   if (ri < 0) throw new Error('No encontré la columna "Reference ID" en ese archivo.');
   return rows.slice(hi + 1).map(r => ({ ref: String(r[ri] || '').trim(), tracking: String(r[ti] || '').replace(/\s+/g, '') })).filter(r => r.ref || r.tracking);
 }
-function ClickNShipTools({ token, uspsDefault, orders, onImported }) {
-  const [exp, setExp] = React.useState(null);   // { orders, sel, pkg, insured }
+// Wave 2: se abre desde el menú "Envíos ⋯" (hideButtons) o con pedidos ya elegidos (tablero o tarjeta)
+// por ref: openExport([ids]) deja marcados solo esos; openImport() abre el selector del CSV.
+const ClickNShipTools = React.forwardRef(function ClickNShipTools({ token, uspsDefault, orders, onImported, hideButtons }, ref) {
+  const [exp, setExp] = React.useState(null);   // { orders, sel, pkg, insured, note }
   const [imp, setImp] = React.useState(null);   // { matches, unmatched, conflicts, markSent }
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState(null);
   const fileRef = React.useRef(null);
   const def = uspsDefault || DEFAULT_SHIPPING.uspsDefaultPackage;
 
-  const openExport = async () => {
+  const openExport = async preIds => {
+    const want = Array.isArray(preIds) && preIds.length ? new Set(preIds.map(String)) : null;
     setBusy(true); setMsg(null);
     try {
       const pre = await apiCall('order/cns-export', { token, preview: true });
-      if (!pre.orders.length) { setMsg({ ok: false, text: 'No hay pedidos a EE.UU. pendientes de guía.' }); return; }
-      const sel = {}; pre.orders.forEach(o => { sel[o.id] = !o.issues.length; });
-      setExp({ orders: pre.orders, sel, pkg: { ...def }, insured: 100 });
+      const list = want ? pre.orders.filter(o => want.has(String(o.id))) : pre.orders;
+      if (!list.length) { setMsg({ ok: false, text: want ? 'Ninguno de los pedidos elegidos está pendiente de guía a EE.UU. (sin tracking).' : 'No hay pedidos a EE.UU. pendientes de guía.' }); return; }
+      const sel = {}; list.forEach(o => { sel[o.id] = !o.issues.length; });
+      const missing = want ? want.size - list.length : 0;
+      setExp({ orders: list, sel, pkg: { ...def }, insured: 100, note: missing ? missing + ' de los elegidos no ' + (missing === 1 ? 'está' : 'están') + ' pendiente' + (missing === 1 ? '' : 's') + ' de guía a EE.UU. (no van a EE.UU. o ya tienen tracking).' : '' });
     } catch (e) { setMsg({ ok: false, text: e.message || 'No se pudo leer los pedidos.' }); }
     finally { setBusy(false); }
   };
+  React.useImperativeHandle(ref, () => ({ openExport, openImport: () => fileRef.current && fileRef.current.click() }));
   const doExport = async () => {
     const ids = exp.orders.filter(o => exp.sel[o.id]).map(o => o.id);
     setBusy(true); setMsg(null);
@@ -3510,13 +3517,14 @@ function ClickNShipTools({ token, uspsDefault, orders, onImported }) {
   return (
     <div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <button onClick={openExport} disabled={busy} style={btn}>{busy && !exp ? 'Leyendo…' : '⬇ Exportar para Click-N-Ship'}</button>
-        <button onClick={() => fileRef.current && fileRef.current.click()} disabled={busy} style={btn}>⬆ Importar trackings</button>
+        {!hideButtons && <button onClick={() => openExport()} disabled={busy} style={btn}>{busy && !exp ? 'Leyendo…' : '⬇ Exportar para Click-N-Ship'}</button>}
+        {!hideButtons && <button onClick={() => fileRef.current && fileRef.current.click()} disabled={busy} style={btn}>⬆ Importar trackings</button>}
         <label htmlFor="cnsImportFile" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0,0,0,0)' }}>Archivo CSV de Click-N-Ship</label>
         <input id="cnsImportFile" ref={fileRef} type="file" accept=".csv,text/csv" onChange={onFile} style={{ display: 'none' }} />
       </div>
+      {hideButtons && busy && !exp && <div role="status" aria-live="polite" style={{ fontSize: 12, color: '#5B4A63', marginTop: 6 }}>Leyendo pedidos pendientes de guía…</div>}
       {msg && (
-        <div role={msg.ok ? 'status' : 'alert'} aria-live={msg.ok ? 'polite' : 'assertive'}
+        <div role={msg.ok ? 'status' : 'alert'} aria-live={msg.ok ? 'polite' : 'assertive'} data-testid="cnsMsg"
           style={{ marginTop: 8, fontSize: 12, color: msg.ok ? '#166534' : '#DC2626', maxWidth: 320 }}>{msg.text}</div>
       )}
 
@@ -3524,6 +3532,7 @@ function ClickNShipTools({ token, uspsDefault, orders, onImported }) {
         <Modal onClose={() => !busy && setExp(null)} label="Exportar envíos para Click-N-Ship" boxStyle={{ maxWidth: 520, maxHeight: '88vh', overflowY: 'auto' }}>
           <div style={{ fontWeight: 800, fontSize: 16, marginBottom: 6 }}>Exportar para Click-N-Ship</div>
           <div style={{ fontSize: 12, color: '#7A6880', marginBottom: 12 }}>Pedidos a EE.UU. sin guía ni tracking. Ground Advantage, con el correo y teléfono de cada clienta para los avisos de USPS.</div>
+          {exp.note && <div role="note" data-testid="cnsNote" style={{ fontSize: 12, color: '#92400E', background: '#FEF3C7', borderRadius: 8, padding: '6px 10px', marginBottom: 10 }}>{exp.note}</div>}
           <div style={{ border: '1px solid #eee', borderRadius: 10, marginBottom: 14 }}>
             {exp.orders.map(o => {
               const blocked = o.issues.some(i => i !== 'sin piezas cargadas');
@@ -3590,6 +3599,36 @@ function ClickNShipTools({ token, uspsDefault, orders, onImported }) {
             )}
           </div>
         </Modal>
+      )}
+    </div>
+  );
+});
+
+// Wave 2: los botones secundarios de USPS (exportar a Click-N-Ship, importar trackings, recolección)
+// pasan a un solo botón "Envíos ⋯" en la cabecera de Pedidos (antes ocupaban >500 px a 390 px).
+function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile }) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <div>
+      <button type="button" data-testid="shipMenuBtn" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}
+        style={{ minHeight: 44, padding: '0 16px', background: '#F3EFF5', color: '#5B4A63', borderRadius: 99, fontWeight: 800, fontSize: 13, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+        Envíos ⋯
+      </button>
+      <ClickNShipTools ref={cnsRef} hideButtons token={token} orders={orders} uspsDefault={uspsDefault} onImported={onImported} />
+      {open && (
+        <Sheet title="Envíos USPS" onClose={() => setOpen(false)} mobile={mobile} testid="shipMenu" maxWidth={440}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <button type="button" data-testid="shipMenuExport" style={SHEET_ITEM} onClick={() => { setOpen(false); cnsRef.current && cnsRef.current.openExport(); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>↓</span>
+              <span style={{ flex: 1 }}>Exportar para Click-N-Ship<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Pedidos a EE.UU. que todavía no tienen guía</span></span>
+            </button>
+            <button type="button" data-testid="shipMenuImport" style={SHEET_ITEM} onClick={() => { cnsRef.current && cnsRef.current.openImport(); setOpen(false); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>↑</span>
+              <span style={{ flex: 1 }}>Importar trackings<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>El CSV que baja Click-N-Ship; los marca Enviado</span></span>
+            </button>
+            <PickupTodayButton token={token} asItem />
+          </div>
+        </Sheet>
       )}
     </div>
   );
@@ -6285,7 +6324,68 @@ function suggestLoversPieces(order, orders, products, stock, vecs, n) {
     }),
   };
 }
-function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onLabelGenerated, onProductsChange, onPrintSlip, orders = [] }) {
+// Wave 2 — tarjeta compacta: clienta, fotos de las piezas, total, estado y pago; se abre al tocarla.
+// El "→ siguiente estado" pasó a un selector que deja saltar estados (manda el estado elegido).
+const STATE_FLOW = ['Nuevo', 'Confirmado', 'En proceso', 'Enviado', 'Entregado'];
+function pagoChip(o) {
+  if (isLoversBox(o)) return { t: '♡ Lovers', bg: '#FCE8F3', fg: '#C0336E' };
+  const pe = pagoEstadoOf(o);
+  if (pe === 'reembolsado') return { t: 'Reembolsado', bg: '#EDE9FE', fg: '#6D28D9' };
+  return pe === 'recibido' ? { t: '✓ Pagado', bg: '#DCFCE7', fg: '#15803D' } : { t: 'Por cobrar', bg: '#FEF3C7', fg: '#92400E' };
+}
+function OrderThumbs({ order, products, size = 40 }) {
+  const byId = new Map((products || []).map(p => [String(p.id), p]));
+  const items = (order.productos || []).filter(Boolean);
+  const shown = items.slice(0, 3), more = items.length - shown.length;
+  if (!items.length) return <span aria-hidden="true" style={{ width: size, height: size, borderRadius: 10, background: '#F3EFF5', color: '#9A8BA3', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, flexShrink: 0 }}>◇</span>;
+  return (
+    <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0 }}>
+      {shown.map((l, i) => {
+        const cp = l.id != null && l.id !== '' ? byId.get(String(l.id)) : null;
+        const src = cp ? productImageUrl(cp) : productImageUrl(l);
+        const st = { width: size, height: size, borderRadius: 10, border: '2px solid white', marginLeft: i ? -size * 0.45 : 0, objectFit: 'cover', background: '#F3EFF5', boxSizing: 'border-box', flexShrink: 0 };
+        return src ? <img key={i} src={src} alt="" loading="lazy" style={st} />
+          : <span key={i} style={{ ...st, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: l.manual || !cp ? '#92400E' : '#9B5DE5', fontSize: 13 }}>{l.manual || !cp ? '✧' : '◇'}</span>;
+      })}
+      {more > 0 && <span style={{ width: size, height: size, borderRadius: 10, border: '2px solid white', marginLeft: -size * 0.45, background: '#1A1118', color: 'white', fontSize: 11, fontWeight: 800, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box' }}>+{more}</span>}
+    </span>
+  );
+}
+function OrderStateChooser({ order, onChange, disabled }) {
+  const estado = order.estado || 'Nuevo';
+  const ref = order.numero ? ' #' + order.numero : '';
+  const pick = s => {
+    if (disabled || s === estado) return;
+    if ((s === 'Enviado' || s === 'Entregado') && loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; }
+    const from = STATE_FLOW.indexOf(estado), to = STATE_FLOW.indexOf(s);
+    if (from >= 3 && to < from && !window.confirm('El pedido' + ref + ' ya está "' + estado + '". ¿Volver a "' + s + '"?')) return;
+    onChange(order, s);
+  };
+  return (
+    <div role="radiogroup" aria-label={'Estado del pedido' + ref} data-testid="stateChooser" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+      {STATE_FLOW.map(s => {
+        const on = s === estado;
+        return (
+          <button key={s} type="button" role="radio" aria-checked={on} disabled={disabled} onClick={() => pick(s)}
+            style={{ minHeight: 36, padding: '0 11px', borderRadius: 99, fontSize: 12, fontWeight: 800, fontFamily: 'inherit', cursor: disabled ? 'default' : 'pointer',
+              background: on ? (STATE_COLORS[s] || '#E8508A') : 'white', color: on ? 'white' : '#5B4A63', border: '1.5px solid ' + (on ? (STATE_COLORS[s] || '#E8508A') : '#E5DDEA') }}>
+            {on ? '✓ ' : ''}{s}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+function autoDeliveredText(o) {
+  if (!(o && o.estado === 'Entregado' && o.entregadoAuto)) return '';
+  const t = Date.parse(o.entregadoAt);
+  return 'Entregado automático (USPS)' + (Number.isFinite(t) ? ' · ' + new Date(t).toLocaleDateString('es-EC', { day: '2-digit', month: 'short' }) : '');
+}
+const SvgCamera = () => <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg>;
+const SvgChat = () => <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" /></svg>;
+
+function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport }) {
+  const open = onToggle ? !!expanded : true;
   const [showLabelModal, setShowLabelModal] = React.useState(false);
   const [menuOpen, setMenuOpen] = React.useState(false); // ⋯ (archivar / restaurar), wave 1
   const archived = !!order.archivado;
@@ -6360,8 +6460,6 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
   const isUsOrder = ['USA', 'US', 'ESTADOS UNIDOS', 'UNITED STATES', 'EEUU', 'EE.UU.', 'EE UU', 'EE. UU.'].includes(paisUpper);
   const dateStr = new Date(order.fecha).toLocaleDateString('es-EC', { day: '2-digit', month: 'short', year: 'numeric' });
   const estado = order.estado || 'Nuevo';
-  const nextIdx = Math.min(ORDER_STATES.indexOf(estado) + 1, ORDER_STATES.length - 2);
-  const nextState = ORDER_STATES[nextIdx];
   const waNum = waPhone(order);
   const [trackVal, setTrackVal]     = React.useState(order.tracking || '');
   const [carrierVal, setCarrierVal] = React.useState(order.carrier || '');
@@ -6497,18 +6595,42 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
   const buildStatusWaUrl = () => waLink(waNum, buildOrderStatusMsg(order, { estado, tracking: trackVal, carrier: carrierVal }));
   const waStatusUrl = buildStatusWaUrl();
 
+  const nameTxt = orderFullName(order.cliente) || 'Cliente';
+  const chip = pagoChip(order);
+  const autoTxt = autoDeliveredText(order);
+  const nItems = (order.productos || []).filter(Boolean).reduce((s, l) => s + lineQty(l), 0);
   return (
-    <div data-testid="orderCard" data-id={order.id} data-estado={estado} style={{ background: 'white', borderRadius: 16, padding: 18, boxShadow: '0 2px 12px rgba(0,0,0,0.07)', border: '1px solid #f0ecf0', display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div data-testid="orderCard" data-id={order.id} data-estado={estado} data-expanded={open ? '1' : '0'} style={{ background: 'white', borderRadius: 16, padding: open ? 16 : 12, boxShadow: '0 2px 12px rgba(0,0,0,0.07)', border: '1px solid #f0ecf0', display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+      <button type="button" data-testid="orderSummary" onClick={() => onToggle && onToggle(order)} aria-expanded={open}
+        aria-label={(open ? 'Ocultar detalle del pedido' : 'Ver detalle del pedido') + orderRef + ' de ' + nameTxt + ', ' + estado + ', ' + chip.t.replace('✓ ', '') + ', total $' + order.total}
+        style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', minWidth: 0, textAlign: 'left', background: 'none', border: 'none', padding: 0, fontFamily: 'inherit', cursor: onToggle ? 'pointer' : 'default', color: '#1A1118' }}>
+        <OrderThumbs order={order} products={products} />
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ display: 'block', fontWeight: 800, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{nameTxt}</span>
+          <span style={{ display: 'block', fontSize: 12, color: '#7A6880', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{order.numero ? '#' + order.numero + ' · ' : ''}{dateStr}{nItems ? ' · ' + nItems + ' pieza' + (nItems === 1 ? '' : 's') : ''}</span>
+          <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+            <span data-testid="stateChip" style={{ background: STATE_COLORS[estado] || '#E8508A', color: 'white', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>{estado}</span>
+            <span data-testid="pagoChip" style={{ background: chip.bg, color: chip.fg, fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>{chip.t}</span>
+            {autoTxt && <span data-testid="autoDeliveredChip" style={{ background: '#DCFCE7', color: '#166534', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>✓ Automático (USPS)</span>}
+            {archived && <span style={{ background: '#F3EFF5', color: '#5B4A63', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>Archivado</span>}
+          </span>
+        </span>
+        <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, flexShrink: 0 }}>
+          <span style={{ fontWeight: 800, fontSize: 15, color: '#C0336E' }}>${order.total}</span>
+          {onToggle && <span aria-hidden="true" style={{ fontSize: 12, color: '#7A6880', transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }}>▾</span>}
+        </span>
+      </button>
+      {notice && <div role="alert" data-testid="orderNotice" style={{ fontSize: 12, fontWeight: 700, color: '#92400E', background: '#FEF3C7', borderRadius: 10, padding: '8px 10px' }}>{notice}</div>}
+      {open && (<>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-        <div>
-          <div style={{ fontWeight: 700, fontSize: 15, color: '#1A1118' }}>{orderFullName(order.cliente) || 'Cliente'}</div>
+        <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: 12, color: '#7A6880', marginTop: 2 }}>{order.cliente && order.cliente.telefono}{order.cliente?.telefono && order.cliente?.ciudad ? ' · ' : ''}{!order.cliente?.direccion && !order.cliente?.estado && !order.cliente?.zip ? (order.cliente && order.cliente.ciudad) : ''}</div>
           {(order.cliente?.direccion || order.cliente?.estado || order.cliente?.zip) && (
             <div style={{ fontSize: 12, color: '#7A6880', marginTop: 2 }}>
-              📍 {[order.cliente?.direccion, order.cliente?.apto, orderCiudad(order.cliente), order.cliente?.estado, order.cliente?.zip, order.cliente?.pais].filter(Boolean).join(', ')}
+              {[order.cliente?.direccion, order.cliente?.apto, orderCiudad(order.cliente), order.cliente?.estado, order.cliente?.zip, order.cliente?.pais].filter(Boolean).join(', ')}
             </div>
           )}
-          {order.cliente?.email && <div style={{ fontSize: 12, color: '#7A6880', marginTop: 2 }}>✉️ {order.cliente.email}</div>}
+          {order.cliente?.email && <div style={{ fontSize: 12, color: '#7A6880', marginTop: 2, overflowWrap: 'anywhere' }}>{order.cliente.email}</div>}
           {editAddr ? (
             <div style={{ marginTop: 6, background: '#FAF7FB', borderRadius: 10, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 6 }}>
@@ -6595,7 +6717,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
               {!zipFound && (
                 <button onClick={buscarZip} disabled={zipBusy}
                   style={{ fontSize: 11, fontWeight: 700, color: '#7A5F8A', background: '#F3EFF5', border: 'none', borderRadius: 8, padding: '5px 10px', cursor: zipBusy ? 'default' : 'pointer' }}>
-                  {zipBusy ? 'Buscando…' : '🔍 Falta ZIP — estimar'}
+                  {zipBusy ? 'Buscando…' : 'Falta ZIP — estimar'}
                 </button>
               )}
               {zipFound && (
@@ -6615,9 +6737,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             </div>
           )}
         </div>
-        <span style={{ background: STATE_COLORS[estado] || '#E8508A', color: 'white', fontSize: 11, fontWeight: 700, padding: '4px 10px', borderRadius: 99 }}>{estado}</span>
       </div>
-      {notice && <div role="alert" data-testid="orderNotice" style={{ fontSize: 12, fontWeight: 700, color: '#92400E', background: '#FEF3C7', borderRadius: 10, padding: '8px 10px' }}>{notice}</div>}
       {archived && <div data-testid="archivedBadge" style={{ fontSize: 12, fontWeight: 700, color: '#5B4A63', background: '#F3EFF5', borderRadius: 10, padding: '6px 10px' }}>Archivado{order.archivedBy ? ' por ' + String(order.archivedBy).split('.')[0] : ''}{order.archivedAt ? ' · ' + new Date(order.archivedAt).toLocaleDateString('es-EC', { day: '2-digit', month: 'short' }) : ''}</div>}
       <div style={{ fontSize: 12, color: '#7A6B85', display: 'flex', gap: 8, alignItems: 'center' }}>
         {order.numero && <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#7A5F8A', background: '#F3EFF5', padding: '2px 8px', borderRadius: 6 }}>#{order.numero}</span>}
@@ -6630,7 +6750,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
         const on = pe === 'recibido';
         const refund = Number(order.reembolsoCents) > 0 ? ' · reembolso ' + fmtUsd(order.reembolsoCents / 100) : '';
         return (
-          <button type="button" data-testid="pagoToggle" aria-pressed={on} disabled={archived}
+          <button type="button" data-testid="pagoToggle" aria-pressed={on} disabled={archived} aria-label={on ? 'Pago recibido' + refund + ' (toca para marcar por cobrar)' : 'Marcar pago recibido'}
             onClick={() => { if (on) { if (window.confirm('¿Marcar el pedido' + orderRef + ' como "por cobrar"?')) onPagoChange && onPagoChange(order, 'pendiente'); } else onPagoChange && onPagoChange(order, 'recibido'); }}
             style={{ alignSelf: 'flex-start', minHeight: 36, padding: '0 14px', borderRadius: 99, fontSize: 12, fontWeight: 800, fontFamily: 'inherit', cursor: archived ? 'default' : 'pointer',
               background: on ? '#DCFCE7' : '#FEF3C7', color: on ? '#15803D' : '#92400E', border: '1.5px solid ' + (on ? '#86EFAC' : '#FCD34D') }}>
@@ -6638,6 +6758,8 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           </button>
         );
       })()}
+      {!archived && estado !== 'Cancelado' && <OrderStateChooser order={order} onChange={onStatusChange} />}
+      {autoTxt && <div data-testid="autoDelivered" role="note" style={{ alignSelf: 'flex-start', fontSize: 12, fontWeight: 800, color: '#166534', background: '#DCFCE7', borderRadius: 10, padding: '6px 10px' }}>✓ {autoTxt}</div>}
       <div style={{ background: '#FAF7FB', borderRadius: 10, padding: '10px 12px' }}>
         {(order.productos || []).map((p, i) => (
           <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 13, color: '#1A1118', padding: '2px 0' }}>
@@ -6726,11 +6848,11 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           ))}
         </div>
       )}
-      {order.notas && <div style={{ fontSize: 12, color: '#7A6880', fontStyle: 'italic' }}>📝 {order.notas}</div>}
+      {order.notas && <div style={{ fontSize: 12, color: '#7A6880', fontStyle: 'italic' }}>✧ {order.notas}</div>}
 
       {/* ── Tracking ── */}
       <div style={{ background: '#F0F7FF', borderRadius: 10, padding: '10px 12px' }}>
-        <div style={{ fontSize: 11, fontWeight: 700, color: '#3B82F6', letterSpacing: '.08em', marginBottom: 6 }}>📦 TRACKING DE ENVÍO</div>
+        <div style={{ fontSize: 11, fontWeight: 700, color: '#3B82F6', letterSpacing: '.08em', marginBottom: 6 }}>TRACKING DE ENVÍO</div>
         <div style={{ display: 'flex', gap: 6 }}>
           <input
             value={trackVal}
@@ -6741,9 +6863,9 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             style={{ flex: 1, padding: '7px 10px', border: '1.5px solid #BFDBFE', borderRadius: 8, fontSize: 12, outline: 'none', fontFamily: 'inherit', background: 'white' }}
           />
           <button onClick={() => scanInputRef.current && scanInputRef.current.click()}
-            title="Escanear código de barras / QR"
-            style={{ padding: '7px 10px', background: '#3B82F6', color: 'white', border: 'none', borderRadius: 8, fontSize: 14, cursor: 'pointer', flexShrink: 0 }}>
-            📷
+            title="Escanear código de barras / QR" aria-label="Escanear el código de barras de la guía"
+            style={{ padding: '7px 10px', background: '#3B82F6', color: 'white', border: 'none', borderRadius: 8, fontSize: 14, cursor: 'pointer', flexShrink: 0, display: 'inline-flex', alignItems: 'center' }}>
+            <SvgCamera />
           </button>
           <input ref={scanInputRef} type="file" accept="image/*"
             style={{ display: 'none' }} onChange={handleScanFile} />
@@ -6769,7 +6891,13 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
         {isUsOrder && !order.tracking && (
           <button onClick={() => { if (loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; } setShowLabelModal(true); }}
             style={{ marginTop: 8, width: '100%', padding: '8px', background: '#3B82F6', color: 'white', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
-            📦 Envío USPS (cotizar / generar)
+            Envío USPS (cotizar / generar)
+          </button>
+        )}
+        {isUsOrder && !order.tracking && onCnsExport && !archived && estado !== 'Cancelado' && (
+          <button type="button" data-testid="cardCnsExport" onClick={() => { if (loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; } onCnsExport([order.id]); }}
+            style={{ marginTop: 8, width: '100%', padding: '8px', background: 'white', color: '#1D4ED8', border: '1.5px solid #BFDBFE', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+            Exportar este pedido a Click-N-Ship
           </button>
         )}
         {(order.labelBase64 || order.labelStored) && (
@@ -6784,7 +6912,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
               } catch (e) { alert('No se pudo abrir la guía: ' + e.message); }
             }}
             style={{ display: 'block', width: '100%', marginTop: 8, textAlign: 'center', padding: '8px', background: '#EFF6FF', color: '#3B82F6', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
-            🖨️ Ver/imprimir guía USPS
+            Ver / imprimir guía USPS
           </button>
         )}
         {/* 22 oct: seguimiento en usps.com para cualquier pedido con tracking de USPS (también los
@@ -6796,7 +6924,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           return (
             <a href={`https://tools.usps.com/go/TrackConfirmAction?tLabels=${encodeURIComponent(tn)}`} target="_blank" rel="noopener noreferrer"
               style={{ display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 8, textAlign: 'center', padding: '8px', background: '#F3EFF5', color: '#5B4A63', borderRadius: 8, fontSize: 12, fontWeight: 700, textDecoration: 'none' }}>
-              📍 Ver seguimiento en USPS
+              Ver seguimiento en USPS ↗
             </a>
           );
         })()}
@@ -6832,14 +6960,9 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
         </button>
       ) : (
       <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
-        {estado !== 'Entregado' && estado !== 'Cancelado' && (
-          <button onClick={() => { if ((nextState === 'Enviado' || nextState === 'Entregado') && loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; } onStatusChange(order, nextState); }}
-            style={{ flex: 1, padding: '8px', background: STATE_COLORS[nextState] || '#E8508A', color: 'white', borderRadius: 99, fontSize: 12, fontWeight: 700, border: 'none', cursor: 'pointer' }}>
-            → {nextState}
-          </button>
-        )}
-        <button onClick={() => { if (window.confirm('¿Cancelar el pedido' + (order.numero ? ' #' + order.numero : '') + '?')) onStatusChange(order, 'Cancelado'); }}
-          style={{ padding: '8px 12px', background: '#FEE2E2', color: '#DC2626', borderRadius: 99, fontSize: 12, fontWeight: 700, border: 'none', cursor: 'pointer' }} title="Cancelar">✕</button>
+        {estado !== 'Cancelado' && <button onClick={() => { if (window.confirm('¿Cancelar el pedido' + (order.numero ? ' #' + order.numero : '') + '?')) onStatusChange(order, 'Cancelado'); }}
+          aria-label={'Cancelar el pedido' + orderRef}
+          style={{ padding: '8px 12px', background: '#FEE2E2', color: '#DC2626', borderRadius: 99, fontSize: 12, fontWeight: 700, border: 'none', cursor: 'pointer' }} title="Cancelar">✕ Cancelar</button>}
         {waStatusUrl && (() => {
           // Idioma del WhatsApp de esta clienta (22 oct): se ve cuál se va a usar y se cambia con un toque
           // (se guarda en el pedido). Tienda web = idioma en que compró; manual = por teléfono, default ES.
@@ -6871,7 +6994,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             const url = waLink(waNum, buildOrderStatusMsg(order, { estado, tracking: trackVal, carrier: carrierVal, usps: u }));
             if (w) w.location.href = url; else window.location.href = url;
           }}
-          style={{ padding: '8px 12px', background: '#DCF8C6', color: '#128C7E', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 4 }}>💬 Notificar</a>}
+          style={{ padding: '8px 12px', background: '#DCF8C6', color: '#128C7E', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 4 }}><SvgChat /> Notificar</a>}
         <button type="button" onClick={() => setMenuOpen(true)} aria-haspopup="dialog" aria-expanded={menuOpen} data-testid="orderMenu"
           aria-label={'Más acciones del pedido' + orderRef}
           style={{ minWidth: 40, padding: '8px 12px', background: '#F9F5F7', color: '#5B4A63', borderRadius: 99, fontSize: 16, fontWeight: 800, border: 'none', cursor: 'pointer', lineHeight: 1 }}>⋯</button>
@@ -6889,6 +7012,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           </div>
         </Modal>
       )}
+      </>)}
     </div>
   );
 }
@@ -10329,9 +10453,32 @@ function boardMoveProblem(order, to) {
   return '';
 }
 function orderLabel(o) { return o.numero ? '#' + o.numero : 'pedido ' + o.id; }
-function FulfillmentBoard({ orders, products, onMove, onPrint }) {
+// Wave 2 — acciones en lote sobre los pedidos marcados: Confirmar, Marcar en proceso, Hoja de
+// preparación, Exportar a Click-N-Ship y Marcar pago recibido. Van uno por uno (cada cambio con su
+// versión, como siempre) mostrando el avance; un 409 de un pedido no frena a los demás: se junta
+// y se informa al final ("cambió en otro teléfono").
+const BOARD_BATCH = {
+  confirm: { label: 'Confirmar', doing: 'Confirmando', target: 'Confirmado' },
+  process: { label: 'Marcar en proceso', doing: 'Marcando en proceso', target: 'En proceso' },
+  pago:    { label: 'Marcar pago recibido', doing: 'Marcando pago recibido' },
+};
+function boardBatchPatch(kind, o) {
+  if (kind === 'pago') {
+    if (isLoversBox(o)) return { skip: 'caja de Lovers' };
+    const pe = pagoEstadoOf(o);
+    if (pe === 'recibido') return { skip: 'ya estaba pagado' };
+    if (pe === 'reembolsado') return { skip: 'reembolsado' };
+    return { patch: { pagoEstado: 'recibido' } };
+  }
+  const to = BOARD_BATCH[kind].target;
+  const from = BOARD_STATES.indexOf(o.estado || 'Nuevo');
+  if (from >= BOARD_STATES.indexOf(to)) return { skip: 'ya estaba ' + (o.estado || 'Nuevo') };
+  return { patch: { estado: to } };
+}
+function FulfillmentBoard({ orders, products, onMove, onPrint, sendOp, onExportCns }) {
   const [sel, setSel] = useState([]);
   const [msg, setMsg] = useState(null); // { text, err }
+  const [batch, setBatch] = useState(null); // { kind, done, total } mientras corre
   const [dragId, setDragId] = useState(null);
   const now = Date.now();
   const visible = orders.filter(o => {
@@ -10349,16 +10496,46 @@ function FulfillmentBoard({ orders, products, onMove, onPrint }) {
   };
   const toggle = id => setSel(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
   const selOrders = visible.filter(o => sel.includes(o.id));
+  const runBatch = async kind => {
+    if (batch || !selOrders.length || !sendOp) return;
+    const list = selOrders.slice(), def = BOARD_BATCH[kind];
+    const ok = [], conflicts = [], failed = [], skipped = [];
+    setMsg(null);
+    setBatch({ kind, done: 0, total: list.length });
+    for (const o of list) {
+      const r = boardBatchPatch(kind, o);
+      if (r.skip) skipped.push(orderLabel(o) + ' (' + r.skip + ')');
+      else {
+        try { await sendOp(o, r.patch); ok.push(o); }
+        catch (e) { (e && e.status === 409 ? conflicts : failed).push(orderLabel(o)); }
+      }
+      setBatch(b => (b ? { ...b, done: b.done + 1 } : b));
+    }
+    setBatch(null);
+    const parts = [(ok.length ? '✓ ' : '') + def.label + ': ' + ok.length + ' de ' + list.length + ' listo' + (ok.length === 1 ? '' : 's')];
+    if (conflicts.length) parts.push(conflicts.length === 1
+      ? '1 cambió en otro teléfono y no se tocó: ' + conflicts[0] + ' (ya ves cómo quedó; revísalo y vuelve a intentar)'
+      : conflicts.length + ' cambiaron en otro teléfono y no se tocaron: ' + conflicts.join(', ') + ' (ya ves cómo quedaron; revísalos y vuelve a intentar)');
+    if (failed.length) parts.push('no se guardaron por un error: ' + failed.join(', '));
+    if (skipped.length) parts.push('se saltaron: ' + skipped.join(', '));
+    setMsg({ text: parts.join(' · '), err: !!(conflicts.length || failed.length) });
+  };
+  const bbtn = (on, primary) => ({ minHeight: 40, padding: '0 12px', borderRadius: 99, border: primary ? 'none' : '1.5px solid #D9C9EE', background: !on ? '#F3EFF5' : primary ? '#1A1118' : 'white', color: !on ? '#9A8BA3' : primary ? 'white' : '#5B3F8A', fontWeight: 700, fontSize: 12, cursor: on ? 'pointer' : 'default', whiteSpace: 'nowrap' });
+  const can = selOrders.length > 0 && !batch;
   return (
     <div data-testid="board">
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
-        <span style={{ fontSize: 12, color: '#7A6880', flex: 1, minWidth: 200 }}>Mueve cada pedido con sus botones o arrastrándolo a otra columna. Marca varios para imprimir sus hojas de preparación juntas.</span>
-        <button type="button" disabled={!selOrders.length} onClick={() => onPrint(selOrders)} data-testid="boardPrintSel"
-          style={{ padding: '8px 14px', borderRadius: 99, border: '1.5px solid #D9C9EE', background: selOrders.length ? 'white' : '#F3EFF5', color: '#5B3F8A', fontWeight: 700, fontSize: 12, cursor: selOrders.length ? 'pointer' : 'default' }}>
-          ▤ Imprimir hojas ({selOrders.length})
-        </button>
-        {selOrders.length > 0 && <button type="button" onClick={() => setSel([])} style={{ fontSize: 12, color: '#7A6880', textDecoration: 'underline' }}>Quitar selección</button>}
+      <div style={{ fontSize: 12, color: '#7A6880', marginBottom: 8 }}>Mueve cada pedido con sus botones o arrastrándolo a otra columna. Marca varios para cambiarlos juntos.</div>
+      <div data-testid="boardBatchBar" role="toolbar" aria-label="Acciones para los pedidos marcados"
+        style={{ position: 'sticky', top: 0, zIndex: 5, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', background: selOrders.length ? '#F1EAFB' : 'transparent', borderRadius: 12, padding: selOrders.length ? 8 : 0, marginBottom: 10 }}>
+        <span style={{ fontSize: 12, fontWeight: 800, color: '#5B3F8A', marginRight: 4 }} data-testid="boardSelCount">{selOrders.length ? selOrders.length + ' marcado' + (selOrders.length === 1 ? '' : 's') + ':' : 'Ninguno marcado'}</span>
+        <button type="button" disabled={!can} onClick={() => runBatch('confirm')} data-testid="batchConfirm" style={bbtn(can, true)}>Confirmar</button>
+        <button type="button" disabled={!can} onClick={() => runBatch('process')} data-testid="batchProcess" style={bbtn(can, true)}>Marcar en proceso</button>
+        <button type="button" disabled={!can} onClick={() => onPrint(selOrders)} data-testid="boardPrintSel" style={bbtn(can)}>▤ Hoja de preparación ({selOrders.length})</button>
+        {onExportCns && <button type="button" disabled={!can} onClick={() => onExportCns(selOrders.map(o => o.id))} data-testid="batchCns" style={bbtn(can)}>Exportar CNS</button>}
+        <button type="button" disabled={!can} onClick={() => runBatch('pago')} data-testid="batchPago" style={bbtn(can)}>Marcar pago recibido</button>
+        {selOrders.length > 0 && !batch && <button type="button" onClick={() => setSel([])} style={{ minHeight: 40, fontSize: 12, color: '#7A6880', textDecoration: 'underline' }}>Quitar selección</button>}
       </div>
+      {batch && <div role="status" aria-live="polite" data-testid="batchProgress" style={{ fontSize: 12, fontWeight: 700, color: '#5B3F8A', marginBottom: 8 }}>{BOARD_BATCH[batch.kind].doing}… {batch.done} de {batch.total}</div>}
       <div role={msg && msg.err ? 'alert' : 'status'} aria-live={msg && msg.err ? 'assertive' : 'polite'} data-testid="boardMsg"
         style={{ fontSize: 12, fontWeight: 600, borderRadius: 8, padding: msg ? '6px 10px' : 0, marginBottom: msg ? 10 : 0, background: msg ? (msg.err ? '#FEF3C7' : '#DCFCE7') : 'transparent', color: msg && msg.err ? '#92400E' : '#166534' }}>
         {msg ? msg.text : ''}
@@ -10388,7 +10565,7 @@ function FulfillmentBoard({ orders, products, onMove, onPrint }) {
                       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
                         <input type="checkbox" id={'bsel-' + o.id} checked={sel.includes(o.id)} onChange={() => toggle(o.id)} style={{ marginTop: 3 }} />
                         <label htmlFor={'bsel-' + o.id} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
-                          <span style={SR_ONLY}>Elegir para imprimir: </span>
+                          <span style={SR_ONLY}>Marcar: </span>
                           <span style={{ display: 'block', fontSize: 13, fontWeight: 800, color: '#1A1118', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{orderFullName(o.cliente) || 'Cliente'}</span>
                           <span style={{ display: 'block', fontSize: 11, color: '#7A6880' }}>{orderLabel(o)} · {Number.isFinite(orderTime(o)) ? fmtDay(orderTime(o)) : ''}</span>
                         </label>
@@ -11067,6 +11244,9 @@ function App() {
   const [loversCount, setLoversCount] = useState(0);
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [ordersView, setOrdersView]         = useState('active');
+  // Wave 2: tarjetas de pedido compactas — cuáles están abiertas (sobrevive a que cambien de grupo).
+  const [openOrders, setOpenOrders]         = useState(() => new Set());
+  const cnsRef = useRef(null); // ClickNShipTools (menú Envíos ⋯): exportar con pedidos ya elegidos
   const [loteOnly, setLoteOnly]             = useState(false);
   const [histSearch, setHistSearch]         = useState('');
   const [histFrom, setHistFrom]             = useState('');
@@ -11660,6 +11840,11 @@ function App() {
   const restoreOrder = ord => sendOrderOp(ord, { restore: true }, x => { const c = { ...x }; delete c.archivado; delete c.archivedAt; return c; })
     .then(() => setTimeout(loadStock, 1500)).catch(() => {});
   const setPagoEstado = (ord, v) => updateOrderRemote(ord, { pagoEstado: v });
+  const toggleOrderOpen = ord => setOpenOrders(s => { const n = new Set(s); if (n.has(ord.id)) n.delete(ord.id); else n.add(ord.id); return n; });
+  // Lote del tablero (wave 2): mismo camino que un cambio suelto (versión + cola), pero devuelve el
+  // error para que el tablero junte los 409 y los informe al final.
+  const batchOrderOp = (ord, patch) => sendOrderOp(ord, { patch }, x => ({ ...x, ...patch }));
+  const exportCns = ids => { if (cnsRef.current) cnsRef.current.openExport(ids); };
   const applyBulk = (changes, action) => {
     const m = new Map(changes.map(c => [String(c.id), c.patch]));
     setProducts(prev => prev.map(x => m.has(String(x.id)) ? { ...x, ...m.get(String(x.id)) } : x));
@@ -12031,6 +12216,7 @@ function App() {
             onCarrierChange: (ord, carrier) => updateOrderRemote(ord, { carrier }),
             onClienteUpdate: (ord, updates) => updateOrderRemote(ord, { cliente: updates }),
             onLabelGenerated: (ord, data) => { setOrders(prev => prev.map(x => x.id === ord.id ? { ...x, tracking: data.tracking, carrier: 'USPS', labelBase64: data.labelBase64, labelStored: true } : x)); },
+            expanded: openOrders.has(o.id), onToggle: toggleOrderOpen, onCnsExport: exportCns,
           });
           const histFiltered   = histOrders.filter(o => {
             const oDate = o.fecha ? o.fecha.substring(0, 10) : '';
@@ -12046,8 +12232,7 @@ function App() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: 18, color: '#1A1118' }}>Pedidos</div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-                  <PickupTodayButton token={session.token} />
-                  <ClickNShipTools token={session.token} orders={liveOrders} uspsDefault={shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage}
+                  <ShippingMenu token={session.token} orders={liveOrders} cnsRef={cnsRef} mobile={isMobile} uspsDefault={shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage}
                     onImported={(ord, tracking, markSent) => {
                       const missing = loversMissingPieces(ord);
                       const patch = { tracking, carrier: 'USPS', ...(markSent && !missing && ord.estado !== 'Entregado' ? { estado: 'Enviado' } : {}) };
@@ -12055,7 +12240,7 @@ function App() {
                       updateOrderRemote(ord, patch);
                     }} />
                   <button onClick={() => setShowOrderModal(true)}
-                    style={{ padding: '10px 20px', background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', borderRadius: 99, fontWeight: 700, fontSize: 13, border: 'none', cursor: 'pointer', boxShadow: '0 4px 12px rgba(232,80,138,.3)' }}>
+                    style={{ minHeight: 44, padding: '0 18px', background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', borderRadius: 99, fontWeight: 700, fontSize: 13, border: 'none', cursor: 'pointer', boxShadow: '0 4px 12px rgba(232,80,138,.3)', whiteSpace: 'nowrap' }}>
                     + Nuevo pedido
                   </button>
                 </div>
@@ -12079,10 +12264,10 @@ function App() {
               )}
 
               {/* Sub-nav Activos / Historial */}
-              <div style={{ display: 'flex', gap: 4, marginBottom: 20, background: '#F3EFF5', borderRadius: 12, padding: 4, width: 'fit-content', maxWidth: '100%', flexWrap: 'wrap' }}>
+              <div className="adm-scrollx" style={{ display: 'flex', gap: 4, marginBottom: isMobile ? 12 : 20, background: '#F3EFF5', borderRadius: 12, padding: 4, width: 'fit-content', maxWidth: '100%', flexWrap: 'nowrap', overflowX: 'auto' }}>
                 {[['active', '📦 Activos', activeOrders.length], ['board', '▦ Preparar (tablero)', 0], ['history', '📋 Historial', histOrders.length], ['archived', 'Archivados', archivedOrders.length]].map(([v, label, count]) => (
                   <button key={v} onClick={() => setOrdersView(v)} aria-pressed={ordersView === v}
-                    style={{ padding: '8px 18px', borderRadius: 9, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 13, fontFamily: 'inherit',
+                    style={{ padding: isMobile ? '8px 12px' : '8px 18px', borderRadius: 9, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 13, fontFamily: 'inherit', whiteSpace: 'nowrap', flexShrink: 0,
                       background: ordersView === v ? 'white' : 'transparent',
                       color: ordersView === v ? '#E8508A' : '#7A6880',
                       boxShadow: ordersView === v ? '0 1px 6px rgba(0,0,0,.1)' : 'none',
@@ -12155,7 +12340,7 @@ function App() {
 
               {/* Vista: Tablero de preparación (26 nov) */}
               {ordersView === 'board' && (
-                <FulfillmentBoard products={products} onMove={changeOrderState} onPrint={list => setSlipOrders(list)}
+                <FulfillmentBoard products={products} onMove={changeOrderState} onPrint={list => setSlipOrders(list)} sendOp={batchOrderOp} onExportCns={exportCns}
                   orders={liveOrders.filter(o => (!loteOnly || o.lote) && orderMatchesSearch(o, histSearch))} />
               )}
 
