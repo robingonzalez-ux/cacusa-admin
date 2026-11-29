@@ -1,0 +1,10 @@
+{
+  "name": "cacusa-admin-compile",
+  "private": true,
+  "description": "Precompila el JSX de index.html a app.compiled.js (lo corre el workflow compile.yml). Versiones fijas.",
+  "dependencies": {
+    "@babel/core": "7.29.16",
+    "@babel/preset-react": "7.29.7",
+    "terser": "5.51.4"
+  }
+}

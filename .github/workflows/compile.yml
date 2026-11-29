@@ -1,0 +1,54 @@
+# Panel precompilado (wave 3): cada push a main que toque index.html (o el compilador) regenera
+# app.compiled.js y, si hace falta, los hashes del CSP de los <script> en línea. index.html sigue
+# siendo la fuente; mientras este workflow corre, el panel abre igual (compila con Babel en el
+# navegador porque el hash del compilado no coincide). Su propio commit lleva [skip ci] y además
+# GITHUB_TOKEN no dispara workflows nuevos: no hay loop.
+name: Compilar panel
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'tools/compile/**'
+      - '.github/workflows/compile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compile-panel
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Instalar compilador (versiones fijas)
+        working-directory: tools/compile
+        run: npm ci --no-audit --no-fund
+      - name: Compilar
+        working-directory: tools/compile
+        run: node compile.js
+      - name: Verificar sintaxis
+        run: node --check app.compiled.js
+      - name: Commit
+        run: |
+          if git diff --quiet -- app.compiled.js index.html; then echo "Sin cambios"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.compiled.js index.html
+          git commit -m "Panel compilado (app.compiled.js) [skip ci]"
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1

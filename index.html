@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https://cacusabytaitus.com; connect-src 'self' https://identitytoolkit.googleapis.com https://cacusa-pos-default-rtdb.firebaseio.com https://cacusa-admin.facturacioncacusa.workers.dev https://cacusa-lovers-webhook.facturacioncacusa.workers.dev https://api.mymemory.translated.net https://photon.komoot.io; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-alQ2DNXdamK7MDfH075IQgCzI/LjFsD8EXuj7v5sb30=' 'sha256-dKaIIup2EqPH+w8JvS3HjLhUL7Rk4bk8xXYWSZPDQM0=' blob: 'wasm-unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https://cacusabytaitus.com; connect-src 'self' https://identitytoolkit.googleapis.com https://cacusa-pos-default-rtdb.firebaseio.com https://cacusa-admin.facturacioncacusa.workers.dev https://cacusa-lovers-webhook.facturacioncacusa.workers.dev https://api.mymemory.translated.net https://photon.komoot.io; object-src 'none'; base-uri 'self'; form-action 'self'">
 <script>
 // Anti-clickjacking: el panel nunca debe mostrarse dentro de un iframe ajeno
 if (window.top !== window.self) {
@@ -18,9 +18,9 @@ if (window.top !== window.self) {
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="CACUSA Admin">
-<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin="anonymous" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z" onerror="window.__bootError && window.__bootError()"></script>
-<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin="anonymous" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1" onerror="window.__bootError && window.__bootError()"></script>
-<script src="https://unpkg.com/@babel/standalone@7.29.7/babel.min.js" crossorigin="anonymous" integrity="sha384-ezQ6HS3FLspd9te19o2McUV6FAK091+GG7KO54f/R8DKgCDi7fULhapNrd5LY+vG" onerror="window.__bootError && window.__bootError()"></script>
+<!-- Wave 3: React vendorizado (mismo archivo y sha384 que unpkg); si falla, el arranque lo pide a unpkg. -->
+<script src="/vendor/react-18.3.1.production.min.js" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z"></script>
+<script src="/vendor/react-dom-18.3.1.production.min.js" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 body{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F0EFF5;color:#1a1a2e;-webkit-font-smoothing:antialiased}
@@ -63,17 +63,7 @@ input[type=number].adm-nospin::-webkit-inner-spin-button,input[type=number].adm-
   <div style="width:32px;height:32px;border:3px solid #EE6FA8;border-top-color:transparent;border-radius:50%;animation:spin .8s linear infinite"></div>
   <div id="boot-msg" style="color:#8B2A5A;font-size:14px;max-width:280px">Cargando panel…</div>
 </div></div>
-<script>
-window.__bootError = function(){
-  var m = document.getElementById('boot-msg');
-  if (m) m.textContent = 'No se pudo cargar el panel. Verifica tu conexión e intenta de nuevo.';
-};
-setTimeout(function(){
-  var root = document.getElementById('root');
-  if (root && document.getElementById('boot-msg')) window.__bootError();
-}, 12000);
-</script>
-<script type="text/babel">
+<script type="text/x-cacusa-jsx" id="app-src">
 const {useState, useEffect, useRef} = React;
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -13582,6 +13572,61 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js', { scope: '/' })
     .catch(err => console.error('No se pudo registrar el Service Worker de push:', err));
 }
+</script>
+<script>
+// Arranque (wave 3) — va DESPUÉS de #app-src para poder leerlo. OJO: el CSP solo deja correr este script por su hash 'sha256-…' — si lo cambias,
+// corre `node tools/compile/compile.js` (actualiza el hash; el workflow compile.yml también lo hace).
+// 1) React: el vendorizado ya cargó arriba; si no, unpkg (mismo sha384).
+// 2) Hash SHA-256 del JSX de #app-src → /app.compiled.js?h=…: si trae ESE hash, se ejecuta (rápido).
+// 3) Si no (falta, está atrasado o falla), Babel Standalone compila el JSX acá, como antes.
+(function () {
+  var REACT = [['React', 'https://unpkg.com/react@18.3.1/umd/react.production.min.js', 'sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z'],
+               ['ReactDOM', 'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js', 'sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1']];
+  var BABEL = ['https://unpkg.com/@babel/standalone@7.29.7/babel.min.js', 'sha384-ezQ6HS3FLspd9te19o2McUV6FAK091+GG7KO54f/R8DKgCDi7fULhapNrd5LY+vG'];
+  window.__bootError = function () {
+    var m = document.getElementById('boot-msg');
+    if (m) m.textContent = 'No se pudo cargar el panel. Verifica tu conexión e intenta de nuevo.';
+  };
+  setTimeout(function () { if (document.getElementById('boot-msg')) window.__bootError(); }, 40000);
+  function load(src, sri) {
+    return new Promise(function (res, rej) {
+      var s = document.createElement('script');
+      s.src = src;
+      if (sri) { s.integrity = sri; s.crossOrigin = 'anonymous'; }
+      s.onload = function () { res(); };
+      s.onerror = function () { rej(new Error('No se pudo cargar ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+  function ensureReact() {
+    var p = Promise.resolve();
+    window.__cacusaReactSrc = 'vendor';
+    REACT.forEach(function (r) { p = p.then(function () { if (!window[r[0]]) { window.__cacusaReactSrc = 'unpkg'; return load(r[1], r[2]); } }); });
+    return p;
+  }
+  function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+  function viaBabel(src) {
+    window.__cacusaBoot = 'babel';
+    return (window.Babel ? Promise.resolve() : load(BABEL[0], BABEL[1])).then(function () {
+      var code = window.Babel.transform(src, { presets: ['react'], sourceType: 'script' }).code;
+      var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      return load(url).then(function () { URL.revokeObjectURL(url); });
+    });
+  }
+  var src = document.getElementById('app-src').textContent;
+  var hashP = (window.crypto && crypto.subtle && window.TextEncoder)
+    ? crypto.subtle.digest('SHA-256', new TextEncoder().encode(src)).then(hex, function () { return ''; })
+    : Promise.resolve('');
+  Promise.all([ensureReact(), hashP]).then(function (r) {
+    var h = r[1];
+    if (!h) return viaBabel(src);
+    return load('/app.compiled.js?h=' + h.slice(0, 16)).then(function () {
+      var c = window.__cacusaCompiled;
+      if (c && c.hash === h && typeof c.run === 'function') { window.__cacusaBoot = 'compiled'; c.run(); return; }
+      return viaBabel(src);
+    }, function () { return viaBabel(src); });
+  }).catch(function (e) { console.error('Arranque del panel:', e); window.__bootError(); });
+})();
 </script>
 </body>
 </html>

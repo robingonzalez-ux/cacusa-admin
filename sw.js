@@ -21,8 +21,50 @@ function urlBase64ToUint8Array(base64String) {
 // queda "esperando" mientras haya alguna pestaña del admin abierta — y Tita/Robin
 // normalmente lo dejan abierto en background, así que un fix nunca llegaría a
 // aplicarse en la práctica.
-self.addEventListener('install', () => { self.skipWaiting(); });
-self.addEventListener('activate', e => { e.waitUntil(self.clients.claim()); });
+// Wave 3 — caché del "app shell" para abrir rápido y sin conexión:
+//  - index.html: primero la red (siempre la versión publicada); sin red, la última guardada.
+//  - app.compiled.js (?h=<hash>): se usa lo guardado y se actualiza en segundo plano; el arranque
+//    igual verifica el hash, así que uno atrasado nunca corre código viejo (cae a Babel).
+//  - /vendor/ y /models/ (archivos con versión en el nombre): lo guardado primero.
+// Nunca se guarda nada de otro origen: las respuestas de los Workers (pedidos, clientas, costos)
+// pasan directo a la red, igual que antes.
+const SHELL_CACHE = 'cacusa-admin-shell-v1';
+const SHELL_PRECACHE = ['/', '/vendor/react-18.3.1.production.min.js', '/vendor/react-dom-18.3.1.production.min.js'];
+self.addEventListener('install', e => {
+  self.skipWaiting();
+  e.waitUntil(caches.open(SHELL_CACHE).then(c => c.addAll(SHELL_PRECACHE)).catch(() => {}));
+});
+self.addEventListener('activate', e => {
+  e.waitUntil(Promise.all([
+    self.clients.claim(),
+    caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('cacusa-admin-shell-') && k !== SHELL_CACHE).map(k => caches.delete(k)))),
+  ]));
+});
+function cachePut(req, res) {
+  if (res && res.ok && res.type === 'basic') { const copy = res.clone(); caches.open(SHELL_CACHE).then(c => c.put(req, copy)).catch(() => {}); }
+  return res;
+}
+self.addEventListener('fetch', e => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // Workers, CDNs, Firebase: sin caché del SW
+  const p = url.pathname;
+  if (req.mode === 'navigate' || p === '/' || p === '/index.html') {
+    e.respondWith(fetch(req).then(res => cachePut(new Request('/'), res)).catch(() => caches.match('/').then(r => r || Response.error())));
+    return;
+  }
+  if (p === '/app.compiled.js') {
+    e.respondWith(caches.match(req).then(hit => {
+      const net = fetch(req).then(res => cachePut(req, res));
+      return hit || net;
+    }));
+    return;
+  }
+  if (p.startsWith('/vendor/') || p.startsWith('/models/')) {
+    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(res => cachePut(req, res))));
+  }
+});
 
 self.addEventListener('push', e => {
   // tag por defecto 'cacusa' solo para el caso borde de un push sin payload
