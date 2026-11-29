@@ -12918,8 +12918,9 @@ function App() {
               <div style={{ fontSize: 11, fontWeight: 800, color: '#7A6880', marginBottom: 6, letterSpacing: '.06em' }}>TIKTOK SHOP — CARGA MASIVA</div>
               <div style={{ fontSize: 12, color: '#555', marginBottom: 8, lineHeight: 1.4 }}>
                 {tiktokMeta
-                  ? `Última exportación: ${tiktokMeta.lastCount} producto(s) · ${new Date(tiktokMeta.lastGeneratedAt).toLocaleString('es-EC')}`
-                  : 'Se genera automáticamente cada noche (solo productos nuevos/cambiados). Descárgalo y súbelo a mano en Seller Center → Bulk actions → Upload in bulk.'}
+                  ? `Nuevos o cambiados: ${tiktokMeta.lastCount} producto(s) · ${new Date(tiktokMeta.lastGeneratedAt).toLocaleString('es-EC')}${tiktokMeta.fullCount ? ` · Catálogo completo: ${tiktokMeta.fullCount}` : ''}`
+                  : 'Se genera automáticamente cada noche.'}
+                <div style={{ marginTop: 4 }}>"Nuevos o cambiados" trae solo lo que cambió desde la última vez; "Catálogo completo" trae todas las piezas disponibles. Las fotos van en JPG cuadrado (TikTok no acepta WebP). Súbelo en Seller Center → Bulk actions → Upload in bulk.</div>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button onClick={triggerTiktokExport} disabled={tiktokExportBusy}
@@ -12933,7 +12934,13 @@ function App() {
                 {tiktokDownloadUrl && (
                   <a href={tiktokDownloadUrl} target="_blank" rel="noopener noreferrer"
                     style={{ minHeight: 40, padding: '0 16px', background: 'white', color: '#9B5DE5', border: '1.5px solid #9B5DE5', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}>
-                    Descargar Excel
+                    Nuevos o cambiados
+                  </a>
+                )}
+                {tiktokDownloadUrl && tiktokMeta && tiktokMeta.fullCount > 0 && (
+                  <a href={tiktokDownloadUrl.replace('tiktok_bulk_latest.xlsx', 'tiktok_bulk_full.xlsx')} target="_blank" rel="noopener noreferrer" data-testid="tiktokFull"
+                    style={{ minHeight: 40, padding: '0 16px', background: '#9B5DE5', color: 'white', border: '1.5px solid #9B5DE5', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}>
+                    Catálogo completo ({tiktokMeta.fullCount})
                   </a>
                 )}
               </div>
