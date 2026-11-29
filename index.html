@@ -497,6 +497,20 @@ async function translateTextsBlock(texts) {
   };
 }
 // Textos de los acordeones de la ficha de producto (la tienda los lee de config.texts / texts_en).
+// config.payments (wave 3, contrato con la tienda y cacusa-square): inlineWallets (default false),
+// afterpay (default true) y el rango en USD donde se ofrece Afterpay (default 1–2000, min < max).
+const AFTERPAY_MIN_DEFAULT = 1, AFTERPAY_MAX_DEFAULT = 2000;
+function paymentsOut(pm) {
+  const x = pm && typeof pm === 'object' ? pm : {};
+  const num = (v, d) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? d : Math.round(n * 100) / 100; };
+  return { ...x, inlineWallets: x.inlineWallets === true, afterpay: x.afterpay !== false, afterpayMin: num(x.afterpayMin, AFTERPAY_MIN_DEFAULT), afterpayMax: num(x.afterpayMax, AFTERPAY_MAX_DEFAULT) };
+}
+function paymentsProblems(pm) {
+  const o = paymentsOut(pm);
+  if (!(o.afterpayMin >= 0) || !(o.afterpayMax > 0)) return ['Afterpay: los montos deben ser números positivos.'];
+  if (!(o.afterpayMin < o.afterpayMax)) return ['Afterpay: el monto mínimo tiene que ser menor que el máximo.'];
+  return [];
+}
 const PDP_TEXT_KEYS = [
   ['pdpShipping', 'Envío y entrega'],
   ['pdpCare', 'Cuidados'],
@@ -9913,7 +9927,7 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
       </div>
 
       <div data-testid="paymentsSetting" style={{ background: 'white', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 6px rgba(0,0,0,.06)', marginTop: 16 }}>
-        <div style={{ fontWeight: 800, fontSize: 15, color: '#1A1118', marginBottom: 4 }}>◇ Pagos</div>
+        <div style={{ fontWeight: 800, fontSize: 15, color: '#1A1118', marginBottom: 4 }}>◇ Pagos dentro de la tienda</div>
         <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 14, fontWeight: 600, color: '#1A1118', cursor: 'pointer', minHeight: 44 }}>
           <input type="checkbox" data-testid="inlineWallets" checked={payments.inlineWallets === true} aria-describedby="inlineWalletsHelp"
             onChange={e => { setPayments(x => ({ ...(x || {}), inlineWallets: e.target.checked })); setDirty(true); }}
@@ -9921,8 +9935,28 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
           Pagos con Apple Pay / Google Pay dentro de la tienda
         </label>
         <div id="inlineWalletsHelp" style={{ fontSize: 12, color: '#7A6B85', marginTop: 4, lineHeight: 1.5 }}>
-          Actívalo solo después de verificar el dominio en Square. Apagado, la tienda sigue con el link de pago de Square como hasta ahora. Se sube con "Publicar cambios".
+          Actívalo solo después de verificar el dominio de Apple Pay en Square y poner SQUARE_APP_ID en el Worker cacusa-square. Apagado, la tienda sigue con el link de pago de Square como hasta ahora.
         </div>
+        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 14, fontWeight: 600, color: '#1A1118', cursor: 'pointer', minHeight: 44, marginTop: 14 }}>
+          <input type="checkbox" data-testid="afterpay" checked={payments.afterpay !== false} aria-describedby="afterpayHelp"
+            onChange={e => { setPayments(x => ({ ...(x || {}), afterpay: e.target.checked })); setDirty(true); }}
+            style={{ width: 20, height: 20, marginTop: 1, accentColor: '#9B5DE5', flexShrink: 0 }} />
+          Afterpay (pagar en cuotas)
+        </label>
+        <div id="afterpayHelp" style={{ fontSize: 12, color: '#7A6B85', marginTop: 4, lineHeight: 1.5 }}>Se ofrece solo cuando el total está dentro de este rango (en dólares).</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginTop: 10, opacity: payments.afterpay === false ? .5 : 1 }}>
+          <div>
+            <label htmlFor="afterpayMin" style={lbl}>Mínimo ($)</label>
+            <input id="afterpayMin" data-testid="afterpayMin" type="number" min="0" step="1" inputMode="decimal" value={payments.afterpayMin ?? ''} placeholder={String(AFTERPAY_MIN_DEFAULT)} disabled={payments.afterpay === false}
+              onChange={e => { const v = e.target.value; setPayments(x => ({ ...(x || {}), afterpayMin: v === '' ? '' : Number(v) })); setDirty(true); }} style={inp} />
+          </div>
+          <div>
+            <label htmlFor="afterpayMax" style={lbl}>Máximo ($)</label>
+            <input id="afterpayMax" data-testid="afterpayMax" type="number" min="1" step="1" inputMode="decimal" value={payments.afterpayMax ?? ''} placeholder={String(AFTERPAY_MAX_DEFAULT)} disabled={payments.afterpay === false}
+              onChange={e => { const v = e.target.value; setPayments(x => ({ ...(x || {}), afterpayMax: v === '' ? '' : Number(v) })); setDirty(true); }} style={inp} />
+          </div>
+        </div>
+        {paymentsProblems(payments).length > 0 && <div role="alert" data-testid="afterpayErr" style={{ fontSize: 12, color: '#B91C1C', fontWeight: 700, marginTop: 8 }}>{paymentsProblems(payments)[0]} No se va a poder publicar hasta corregirlo.</div>}
       </div>
 
       <div data-testid="pdpTextsSetting" style={{ background: 'white', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 6px rgba(0,0,0,.06)', marginTop: 16 }}>
@@ -12023,6 +12057,8 @@ function App() {
       alert('Campaña de temporada (Ajustes): corrige estas fechas antes de publicar — el sitio no las mostraría como están en el panel.\n\n' + campProblems.join('\n'));
       return;
     }
+    const payProblems = paymentsProblems(payments);
+    if (payProblems.length) { alert('Ajustes → Pagos: ' + payProblems.join(' ')); return; }
     setSyncing(true); setSyncMsg('☁️ Guardando de forma segura…');
     try {
       // ── Traducción automática al inglés ──
@@ -12086,7 +12122,7 @@ function App() {
           whatsapp: whatsappNum, categories, materials, shipping,
           texts, texts_en, home, home_en, lovers, lovers_en, pages, pages_en,
           campaign,
-          payments: { ...payments, inlineWallets: payments.inlineWallets === true },
+          payments: paymentsOut(payments),
           skuSeq: seqOut,
           translations: enRef.current.translations || undefined
         },
