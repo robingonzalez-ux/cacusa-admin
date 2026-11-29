@@ -487,9 +487,21 @@ async function translateTextsBlock(texts) {
     heroTitle: await t(texts.heroTitle),
     heroSubtitle: texts.heroSubtitle,   // "by Taitus" — marca, no se traduce
     instagram: texts.instagram,         // @usuario — no se traduce
-    perks: await Promise.all((texts.perks || []).map(p => translateToEn(p)))
+    perks: await Promise.all((texts.perks || []).map(p => translateToEn(p))),
+    // Wave 3: acordeones de la ficha. Si se escribió la versión en inglés a mano, va esa; si no, se
+    // traduce el español; vacío = la tienda usa su texto por defecto.
+    ...Object.fromEntries(await Promise.all(PDP_TEXT_KEYS.map(async ([k]) => {
+      const en = String(texts[k + '_en'] || '').trim();
+      return [k, en || (String(texts[k] || '').trim() ? await translateToEn(texts[k]) : '')];
+    })))
   };
 }
+// Textos de los acordeones de la ficha de producto (la tienda los lee de config.texts / texts_en).
+const PDP_TEXT_KEYS = [
+  ['pdpShipping', 'Envío y entrega'],
+  ['pdpCare', 'Cuidados'],
+  ['pdpSize', 'Talla y medidas'],
+];
 // Traduce el bloque "home" (Quiénes somos / Personalización / testimonios)
 async function translateHomeBlock(home) {
   const t = async s => s ? await translateToEn(s) : '';
@@ -9709,7 +9721,7 @@ function CouponsTab({ token }) {
 }
 
 // ── Settings Tab ────────────────────────────────────────────────────────────
-function SettingsTab({ categories, setCategories, materials, setMaterials, shipping, setShipping, texts, setTexts, campaign, setCampaign, products, setProducts, setDirty }) {
+function SettingsTab({ categories, setCategories, materials, setMaterials, shipping, setShipping, texts, setTexts, campaign, setCampaign, payments = {}, setPayments = () => {}, products, setProducts, setDirty }) {
   const setShip = (k, v) => { setShipping(s => ({ ...s, [k]: v === '' ? '' : Number(v) })); setDirty(true); };
   const uspsPkg = shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage;
   const setUspsPkg = (k, v) => { setShipping(s => ({ ...s, uspsDefaultPackage: { ...(s.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage), [k]: v === '' ? '' : Number(v) } })); setDirty(true); };
@@ -9898,6 +9910,36 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
             emptyOk
           />
         </div>
+      </div>
+
+      <div data-testid="paymentsSetting" style={{ background: 'white', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 6px rgba(0,0,0,.06)', marginTop: 16 }}>
+        <div style={{ fontWeight: 800, fontSize: 15, color: '#1A1118', marginBottom: 4 }}>◇ Pagos</div>
+        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 14, fontWeight: 600, color: '#1A1118', cursor: 'pointer', minHeight: 44 }}>
+          <input type="checkbox" data-testid="inlineWallets" checked={payments.inlineWallets === true} aria-describedby="inlineWalletsHelp"
+            onChange={e => { setPayments(x => ({ ...(x || {}), inlineWallets: e.target.checked })); setDirty(true); }}
+            style={{ width: 20, height: 20, marginTop: 1, accentColor: '#9B5DE5', flexShrink: 0 }} />
+          Pagos con Apple Pay / Google Pay dentro de la tienda
+        </label>
+        <div id="inlineWalletsHelp" style={{ fontSize: 12, color: '#7A6B85', marginTop: 4, lineHeight: 1.5 }}>
+          Actívalo solo después de verificar el dominio en Square. Apagado, la tienda sigue con el link de pago de Square como hasta ahora. Se sube con "Publicar cambios".
+        </div>
+      </div>
+
+      <div data-testid="pdpTextsSetting" style={{ background: 'white', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 6px rgba(0,0,0,.06)', marginTop: 16 }}>
+        <div style={{ fontWeight: 800, fontSize: 15, color: '#1A1118', marginBottom: 4 }}>✦ Textos de la ficha de producto</div>
+        <div style={{ fontSize: 12, color: '#7A6B85', marginBottom: 14, lineHeight: 1.5 }}>Lo que se ve al abrir cada acordeón de la ficha. Vacío = el texto corto de siempre (coherente con Envíos, Cuidados y Guía de tallas). Si dejas el inglés vacío, se traduce solo al publicar.</div>
+        {PDP_TEXT_KEYS.map(([k, label]) => (
+          <div key={k} style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: 8, marginBottom: 14 }}>
+            <div>
+              <label htmlFor={'txt-' + k} style={lbl}>{label} (ES)</label>
+              <textarea id={'txt-' + k} data-testid={'txt-' + k} rows={3} value={texts[k] || ''} onChange={e => setText(k, e.target.value)} style={{ ...inp, resize: 'vertical', lineHeight: 1.45 }} />
+            </div>
+            <div>
+              <label htmlFor={'txt-' + k + '_en'} style={lbl}>{label} (EN)</label>
+              <textarea id={'txt-' + k + '_en'} data-testid={'txt-' + k + '_en'} rows={3} value={texts[k + '_en'] || ''} onChange={e => setText(k + '_en', e.target.value)} placeholder="Vacío = traducción automática del español" style={{ ...inp, resize: 'vertical', lineHeight: 1.45 }} />
+            </div>
+          </div>
+        ))}
       </div>
 
       <div style={{ fontSize: 12, color: '#7A6B85', textAlign: 'center', marginTop: 12 }}>
@@ -11487,6 +11529,9 @@ function App() {
   const [home, setHome]               = useState(DEFAULT_HOME);
   const [lovers, setLovers]           = useState(DEFAULT_LOVERS);
   const [pages, setPages]             = useState(DEFAULT_PAGES);
+  // Wave 3: config.payments (hoy solo inlineWallets: Apple Pay / Google Pay dentro de la tienda).
+  // Se conservan las llaves desconocidas al publicar.
+  const [payments, setPayments]       = useState({});
   const [orders, setOrders]           = useState([]);
   const [ordersSha, setOrdersSha]     = useState(null);
   const [stock, setStock]             = useState(null); // {id: n} — null = todavía sin cargar
@@ -11577,7 +11622,7 @@ function App() {
   // o borradas, el orden, y cada bloque de configuración).
   const pubBaseRef = React.useRef(null);
   const resnapRef = React.useRef(false);
-  const cfgNow = { whatsapp: whatsappNum, categories, materials, shipping, texts, campaign, home, lovers, pages, combos };
+  const cfgNow = { whatsapp: whatsappNum, categories, materials, shipping, texts, campaign, home, lovers, pages, combos, payments };
   const takePubSnap = () => {
     pubBaseRef.current = {
       prods: new Map(products.map(p => [String(p.id), JSON.stringify(p)])),
@@ -11608,7 +11653,7 @@ function App() {
     if (common.join(',') !== baseCommon.join(',')) n++;
     for (const [k, v] of Object.entries(cfgNow)) if (base.cfg[k] !== JSON.stringify(v)) n++;
     return n;
-  }, [dirty, products, whatsappNum, categories, materials, shipping, texts, campaign, home, lovers, pages, combos, baseTick]);
+  }, [dirty, products, whatsappNum, categories, materials, shipping, texts, campaign, home, lovers, pages, combos, payments, baseTick]);
   latestRef.current = { products, skuSeq };
   const pendingText = pendingCount ? `Tienes ${pendingCount} cambio${pendingCount === 1 ? '' : 's'} sin publicar` : 'Tienes cambios sin publicar';
 
@@ -11753,6 +11798,7 @@ function App() {
       cuidados:     { ...DEFAULT_PAGES.cuidados,     ...((cfg.pages && cfg.pages.cuidados)     || {}) }
     };
     setPages(mergedPages);
+    setPayments((cfg.payments && typeof cfg.payments === 'object' && !Array.isArray(cfg.payments)) ? cfg.payments : {});
     // Preserva los bloques en inglés y guarda snapshot del español (para re-traducir solo lo editado)
     enRef.current = {
       translations: cfg.translations || null,
@@ -11903,6 +11949,7 @@ function App() {
           whatsapp: whatsappNum, categories, materials, shipping,
           texts, texts_en, home, home_en, lovers, lovers_en, pages, pages_en,
           campaign,
+          payments: { ...payments, inlineWallets: payments.inlineWallets === true },
           skuSeq: seqOut,
           translations: enRef.current.translations || undefined
         },
@@ -11952,7 +11999,7 @@ function App() {
     const cfgChanged = base ? Object.keys(cfgNow).filter(k => base.cfg[k] !== JSON.stringify(cfgNow[k])) : [];
     const has = k => cfgChanged.includes(k);
     const cfg = { ...(data.config || {}) };
-    for (const k of ['categories', 'materials', 'shipping', 'texts', 'campaign', 'home', 'lovers', 'pages']) if (has(k)) cfg[k] = cfgNow[k];
+    for (const k of ['categories', 'materials', 'shipping', 'texts', 'campaign', 'home', 'lovers', 'pages', 'payments']) if (has(k)) cfg[k] = cfgNow[k];
     if (has('whatsapp')) cfg.whatsapp = whatsappNum;
     const seq = { ...((cfg.skuSeq && typeof cfg.skuSeq === 'object') ? cfg.skuSeq : {}) };
     for (const [k, v] of Object.entries(skuSeq || {})) if (!(seq[k] >= v)) seq[k] = v;
@@ -12778,6 +12825,7 @@ function App() {
             shipping={shipping} setShipping={setShipping}
             texts={texts} setTexts={setTexts}
             campaign={campaign} setCampaign={setCampaign}
+            payments={payments} setPayments={setPayments}
             products={products} setProducts={setProducts}
             setDirty={setDirty}
           />
