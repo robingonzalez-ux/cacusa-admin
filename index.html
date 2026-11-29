@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-alQ2DNXdamK7MDfH075IQgCzI/LjFsD8EXuj7v5sb30=' 'sha256-dKaIIup2EqPH+w8JvS3HjLhUL7Rk4bk8xXYWSZPDQM0=' blob: 'wasm-unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https://cacusabytaitus.com; connect-src 'self' https://identitytoolkit.googleapis.com https://cacusa-pos-default-rtdb.firebaseio.com https://cacusa-admin.facturacioncacusa.workers.dev https://cacusa-lovers-webhook.facturacioncacusa.workers.dev https://api.mymemory.translated.net https://photon.komoot.io; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-alQ2DNXdamK7MDfH075IQgCzI/LjFsD8EXuj7v5sb30=' 'sha256-hKNDNJxmKEK/Wtau6ikT/4tp45S/AwZQ1xbrzgn36XA=' blob: 'wasm-unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https://cacusabytaitus.com; connect-src 'self' https://identitytoolkit.googleapis.com https://cacusa-pos-default-rtdb.firebaseio.com https://cacusa-admin.facturacioncacusa.workers.dev https://cacusa-lovers-webhook.facturacioncacusa.workers.dev https://api.mymemory.translated.net https://photon.komoot.io; object-src 'none'; base-uri 'self'; form-action 'self'">
 <script>
 // Anti-clickjacking: el panel nunca debe mostrarse dentro de un iframe ajeno
 if (window.top !== window.self) {
@@ -501,6 +501,10 @@ function paymentsProblems(pm) {
   if (!(o.afterpayMin < o.afterpayMax)) return ['Afterpay: el monto mínimo tiene que ser menor que el máximo.'];
   return [];
 }
+// Colección "Regalos" elegida a mano (wave 3): config.home.giftProductIds (ids como texto, en orden).
+// Vacía = la tienda la arma sola (regla automática de .github/scripts/store_collections.py).
+function giftIdsOf(home) { return Array.isArray(home && home.giftProductIds) ? home.giftProductIds.map(String) : []; }
+function homeSnap(home) { const { giftProductIds, ...rest } = home || {}; return JSON.stringify(rest); }
 const PDP_TEXT_KEYS = [
   ['pdpShipping', 'Envío y entrega'],
   ['pdpCare', 'Cuidados'],
@@ -2463,7 +2467,8 @@ function BatchIntakeModal({ token, products, categories, materials, costs, margi
   );
 }
 
-function ProductModal({ product, onSave, onClose, token, categories, materials, fbSurcharges = {}, fbMarkets = {}, allProducts = [], skuSeq = {}, onEnroll, onDupStock, stockQty, costInfo, margin }) {
+function ProductModal({ product, onSave, onClose, token, categories, materials, fbSurcharges = {}, fbMarkets = {}, allProducts = [], skuSeq = {}, onEnroll, onDupStock, stockQty, costInfo, margin, inGifts = false }) {
+  const [giftDraft, setGiftDraft] = useState(!!inGifts);
   const refCountsPM = useRefCounts(token);
   const cats = (categories && categories.length) ? categories : DEFAULT_CATEGORIES;
   const mats = (materials && materials.length) ? materials : DEFAULT_MATERIALS;
@@ -2780,6 +2785,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       promo,
       ...cleanMeasures(form),
       _stock: stockChanged ? Number(stockDraft) : undefined,
+      _gift: giftDraft !== !!inGifts ? giftDraft : undefined,
       _cost: costDraft.trim() !== initCost ? (costDraft.trim() === '' ? null : Number(costDraft)) : undefined
     });
   };
@@ -3054,6 +3060,10 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
               {costPrice ? <button type="button" data-testid="pmCostPrice" onClick={() => set('price', String(costPrice))} style={{ minHeight: 32, padding: '0 10px', borderRadius: 99, border: '1.5px solid #D9C9EE', background: 'white', color: '#5B3F8A', fontWeight: 700, fontSize: 12 }}>Costo × {margin || MARGIN_DEFAULT}: ${costPrice}</button> : null}
             </div>
           )}
+          <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: 10, minHeight: 44, fontSize: 14, fontWeight: 700, color: '#1A1118', cursor: 'pointer', background: giftDraft ? '#FCE8F3' : '#FAF7FB', borderRadius: 12, padding: '6px 12px' }}>
+            <input type="checkbox" data-testid="pmGift" checked={giftDraft} onChange={e => setGiftDraft(e.target.checked)} style={{ width: 20, height: 20, accentColor: '#E8508A', flexShrink: 0 }} />
+            En la colección Regalos <span aria-hidden="true" style={{ color: '#E8508A' }}>♡</span>
+          </label>
           <div>
             <label htmlFor="pmStock" style={lbl}>Stock (unidades)</label>
             <input id="pmStock" data-testid="pmStock" type="number" inputMode="numeric" min={0} max={9999} step={1} value={stockDraft} onChange={e => setStockDraft(e.target.value)} aria-describedby="pmStockHint" style={{ ...inp, borderColor: stockOk ? '#e4e4e4' : '#FCA5A5' }} />
@@ -9726,7 +9736,59 @@ function CouponsTab({ token }) {
 }
 
 // ── Settings Tab ────────────────────────────────────────────────────────────
-function SettingsTab({ categories, setCategories, materials, setMaterials, shipping, setShipping, texts, setTexts, campaign, setCampaign, payments = {}, setPayments = () => {}, products, setProducts, setDirty }) {
+function GiftCollectionEditor({ products, giftIds, setGiftIds }) {
+  const [q, setQ] = useState('');
+  const [adding, setAdding] = useState(false);
+  const byId = new Map(products.map(p => [String(p.id), p]));
+  const sel = giftIds.map(id => byId.get(id)).filter(Boolean);
+  const missing = giftIds.length - sel.length;
+  const results = q.trim() ? products.filter(p => !giftIds.includes(String(p.id)) && productMatchesSearch(p, q)).slice(0, 8) : [];
+  const move = (i, d) => setGiftIds(ids => { const a = ids.filter(id => byId.has(id)); const j = i + d; if (j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; });
+  const sq = { width: 44, height: 44, borderRadius: 10, background: '#F3EFF5', color: '#5B3F8A', fontSize: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 };
+  return (
+    <div data-testid="giftSetting" style={{ background: 'white', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 6px rgba(0,0,0,.06)', marginBottom: 16 }}>
+      <div style={{ fontWeight: 800, fontSize: 15, color: '#1A1118', marginBottom: 4 }}>♡ Colección Regalos</div>
+      <div style={{ fontSize: 12, color: '#7A6B85', marginBottom: 12, lineHeight: 1.5 }}>Las piezas que salen en "Regalos" en la tienda, en este orden. También se marcan desde cada producto o con la edición masiva. Se sube con "Publicar cambios".</div>
+      {!sel.length && <div data-testid="giftEmpty" style={{ fontSize: 13, color: '#5B4A63', background: '#FAF7FB', borderRadius: 10, padding: '10px 12px', marginBottom: 10 }}>Vacía = se arma sola.</div>}
+      {missing > 0 && <div style={{ fontSize: 12, color: '#92400E', marginBottom: 8 }}>{missing} pieza{missing === 1 ? '' : 's'} de la lista ya no está{missing === 1 ? '' : 'n'} en el catálogo (se quita{missing === 1 ? '' : 'n'} al publicar).</div>}
+      <ol data-testid="giftList" style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
+        {sel.map((p, i) => (
+          <li key={p.id} data-testid="giftItem" data-id={p.id} style={{ display: 'flex', alignItems: 'center', gap: 8, background: '#FAF7FB', borderRadius: 12, padding: 6 }}>
+            <span style={{ width: 48, height: 48, borderRadius: 10, overflow: 'hidden', flexShrink: 0, background: '#F3EFF5' }}>
+              {productImageUrl(p) ? <ZoomImg src={productImageUrl(p)} title={normalizeSku(p.sku)} sub={p.name} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : <Illustration type={p.img} color={p.color} />}
+            </span>
+            <span style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 700, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>{p.name}</span>
+            <button type="button" style={{ ...sq, opacity: i ? 1 : .35 }} disabled={!i} onClick={() => move(i, -1)} aria-label={'Subir ' + p.name}>▲</button>
+            <button type="button" style={{ ...sq, opacity: i < sel.length - 1 ? 1 : .35 }} disabled={i >= sel.length - 1} onClick={() => move(i, 1)} aria-label={'Bajar ' + p.name}>▼</button>
+            <button type="button" data-testid="giftRemove" style={{ ...sq, color: '#B91C1C', background: '#FEF2F2' }} onClick={() => setGiftIds(ids => ids.filter(x => x !== String(p.id)))} aria-label={'Quitar ' + p.name + ' de Regalos'}>✕</button>
+          </li>
+        ))}
+      </ol>
+      {!adding ? (
+        <button type="button" data-testid="giftAddOpen" onClick={() => setAdding(true)} style={{ minHeight: 44, padding: '0 16px', borderRadius: 99, background: 'white', border: '1.5px solid #D9C9EE', color: '#5B3F8A', fontWeight: 700, fontSize: 13 }}>+ Agregar pieza</button>
+      ) : (
+        <div>
+          <label htmlFor="giftSearch" style={SR_ONLY}>Buscar pieza para Regalos</label>
+          <input id="giftSearch" data-testid="giftSearch" type="search" autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nombre o código (AN001)…"
+            style={{ width: '100%', height: 44, padding: '0 12px', border: '1.5px solid #E5DDEA', borderRadius: 10, fontSize: 15 }} />
+          <ul style={{ listStyle: 'none', marginTop: 6 }}>
+            {results.map(p => (
+              <li key={p.id}>
+                <button type="button" data-testid="giftResult" onClick={() => { setGiftIds(ids => [...ids, String(p.id)]); setQ(''); }}
+                  style={{ width: '100%', minHeight: 48, display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', textAlign: 'left', fontFamily: 'inherit', color: '#1A1118', borderBottom: '1px solid #F1ECF3' }}>
+                  <SkuChip sku={p.sku} /><span style={{ flex: 1, minWidth: 0, fontSize: 13 }}>{p.name}</span><span aria-hidden="true" style={{ color: '#E8508A', fontWeight: 800 }}>+</span>
+                </button>
+              </li>
+            ))}
+            {q.trim() && !results.length && <li style={{ fontSize: 12, color: '#7A6880', padding: 8 }}>Sin resultados.</li>}
+          </ul>
+          <button type="button" onClick={() => { setAdding(false); setQ(''); }} style={{ minHeight: 44, fontWeight: 700, fontSize: 13, color: '#5B3F8A' }}>Listo</button>
+        </div>
+      )}
+    </div>
+  );
+}
+function SettingsTab({ categories, setCategories, materials, setMaterials, shipping, setShipping, texts, setTexts, campaign, setCampaign, payments = {}, setPayments = () => {}, giftIds = [], setGiftIds = () => {}, products, setProducts, setDirty }) {
   const setShip = (k, v) => { setShipping(s => ({ ...s, [k]: v === '' ? '' : Number(v) })); setDirty(true); };
   const uspsPkg = shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage;
   const setUspsPkg = (k, v) => { setShipping(s => ({ ...s, uspsDefaultPackage: { ...(s.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage), [k]: v === '' ? '' : Number(v) } })); setDirty(true); };
@@ -9742,6 +9804,7 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
 
   return (
     <div style={{ maxWidth: 620, margin: '0 auto' }}>
+      <GiftCollectionEditor products={products} giftIds={giftIds} setGiftIds={setGiftIds} />
       <ListEditor
         title="🏷️ Categorías de productos"
         hint="Aparecen como filtros en la tienda y en el menú al crear un producto. Renombrar también actualiza los productos."
@@ -11429,6 +11492,7 @@ function PackingSlipView({ orders, products, onClose }) {
 const BULK_ACTIONS = [
   ['price', 'Cambiar precio'], ['promo', 'Poner oferta'], ['unpromo', 'Quitar oferta'],
   ['category', 'Cambiar categoría'], ['available', 'Activar / pausar'], ['stock', 'Fijar stock'], ['measure', 'Medidas'],
+  ['giftAdd', 'Agregar a Regalos'], ['giftDel', 'Quitar de Regalos'],
 ];
 function bulkRound(x, mode) {
   if (mode === '00') return Math.round(x);
@@ -11494,6 +11558,11 @@ function computeBulk(action, prm, products, stock) {
       row.before = cur == null ? '?' : String(cur); row.after = String(q);
       if (cur === q) { row.skip = 'Sin cambio'; return row; }
       row.patch = { stock: q };
+    } else if (action === 'giftAdd' || action === 'giftDel') {
+      const inG = (prm.giftIds || []).includes(String(p.id)), add = action === 'giftAdd';
+      row.before = inG ? 'En Regalos' : 'Fuera'; row.after = add ? 'En Regalos' : 'Fuera';
+      if (inG === add) { row.skip = add ? 'Ya está en Regalos' : 'No está en Regalos'; return row; }
+      row.patch = { _gift: add };
     } else if (action === 'measure') {
       const k = prm.mkey, nv = cleanMeasures({ [k]: prm.mval })[k];
       const show = v => (v == null || v === '' ? '—' : String(v) + (k === 'largo' ? ' cm' : ''));
@@ -11506,12 +11575,12 @@ function computeBulk(action, prm, products, stock) {
   });
   return { rows, globalErr, changes: rows.filter(r => r.patch) };
 }
-function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onClose }) {
+function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onClose, giftIds = [] }) {
   const [action, setAction] = useState('price');
   const [prm, setPrm] = useState({ kind: 'pct', amount: '', round: 'none', label: 'Oferta', endsAt: '', category: '', available: 'active', qty: '', mkey: 'talla', mval: '' });
   const [progress, setProgress] = useState(null); // stock: { done, total, failed: [] , finished }
   const set = (k, v) => setPrm(x => ({ ...x, [k]: v }));
-  const res = computeBulk(action, prm, products, stock);
+  const res = computeBulk(action, { ...prm, giftIds }, products, stock);
   const lbl = { display: 'block', fontSize: 11, fontWeight: 700, color: '#5B4A63', marginBottom: 4 };
   const inp = { padding: '8px 10px', border: '1.5px solid #E5DDEA', borderRadius: 8, fontSize: 13, outline: 'none', width: '100%', fontFamily: 'inherit', background: 'white' };
   const pill = on => ({ fontSize: 12, fontWeight: 700, padding: '6px 11px', borderRadius: 99, cursor: 'pointer', border: on ? '1.5px solid #9B5DE5' : '1.5px solid #E5DDEA', background: on ? '#F1EAFB' : 'white', color: on ? '#5B3F8A' : '#5B4A63' });
@@ -12304,7 +12373,7 @@ function App() {
     };
     snapRef.current = {
       texts:  JSON.stringify(mergedTexts),
-      home:   JSON.stringify(mergedHome),
+      home:   homeSnap(mergedHome),
       pages:  JSON.stringify(mergedPages),
       lovers: JSON.stringify(mergedLovers)
     };
@@ -12394,7 +12463,7 @@ function App() {
       if (JSON.stringify(texts) !== snapRef.current.texts || !texts_en) {
         setSyncMsg('🌐 Traduciendo textos de la tienda…'); texts_en = await translateTextsBlock(texts);
       }
-      if (JSON.stringify(home) !== snapRef.current.home || !home_en) {
+      if (homeSnap(home) !== snapRef.current.home || !home_en) {
         setSyncMsg('🌐 Traduciendo sección "Nosotros"…');  home_en = await translateHomeBlock(home);
       }
       if (JSON.stringify(lovers) !== snapRef.current.lovers || !lovers_en) {
@@ -12444,7 +12513,9 @@ function App() {
         whatsapp: whatsappNum,
         config: {
           whatsapp: whatsappNum, categories, materials, shipping,
-          texts, texts_en, home, home_en, lovers, lovers_en, pages, pages_en,
+          texts, texts_en, lovers, lovers_en, pages, pages_en, home_en,
+          // Regalos: solo ids que siguen en el catálogo que se publica (wave 3).
+          home: { ...home, giftProductIds: giftIdsOf(home).filter(id => prodsOut.some(p => String(p.id) === id)) },
           campaign,
           payments: paymentsOut(payments),
           skuSeq: seqOut,
@@ -12455,7 +12526,7 @@ function App() {
       }, null, 2);
       // Refresca el snapshot para no re-traducir lo mismo en la próxima publicación de esta sesión
       enRef.current = { translations: enRef.current.translations, texts_en, home_en, pages_en, lovers_en };
-      snapRef.current = { texts: JSON.stringify(texts), home: JSON.stringify(home), pages: JSON.stringify(pages), lovers: JSON.stringify(lovers) };
+      snapRef.current = { texts: JSON.stringify(texts), home: homeSnap(home), pages: JSON.stringify(pages), lovers: JSON.stringify(lovers) };
       // Wave 1: se manda el sha sobre el que se editó; si otra persona publicó entretanto → 409.
       const sv = await apiCall('save', { token: session.token, path: PRODUCTS_PATH, content: json, message: `[Admin] Productos - ${session.username}`, ...(productsSha ? { baseSha: productsSha } : {}) });
       if (sv && sv.sha) setProductsSha(sv.sha);
@@ -12537,7 +12608,8 @@ function App() {
     if (items.length) setPrePub(items); else publish();
   };
   const saveProduct = async p => {
-    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
+    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, _gift, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
+    if (_gift !== undefined) setGiftIds(ids => _gift ? (ids.includes(String(prodRaw.id)) ? ids : [...ids, String(prodRaw.id)]) : ids.filter(x => x !== String(prodRaw.id)));
     // Stock y costo nunca entran al producto (data/products.json es público).
     const known = products.some(x => x.id === prodRaw.id) && pubBaseRef.current && pubBaseRef.current.prods.has(String(prodRaw.id));
     if (_stock !== undefined) {
@@ -12680,11 +12752,20 @@ function App() {
   const batchOrderOp = (ord, patch) => sendOrderOp(ord, { patch }, x => ({ ...x, ...patch }));
   const exportCns = ids => { if (cnsRef.current) cnsRef.current.openExport(ids); };
   const applyBulk = (changes, action) => {
+    if (action === 'giftAdd' || action === 'giftDel') {
+      const ids = changes.map(c => String(c.id));
+      setGiftIds(cur => action === 'giftAdd' ? [...cur, ...ids.filter(id => !cur.includes(id))] : cur.filter(id => !ids.includes(id)));
+      setShowBulk(false);
+      setBulkMsg('✓ ' + ids.length + ' pieza' + (ids.length === 1 ? '' : 's') + (action === 'giftAdd' ? ' agregada' : ' quitada') + (ids.length === 1 ? '' : 's') + (action === 'giftAdd' ? ' a' : ' de') + ' la colección Regalos. Pulsa "☁️ Publicar cambios" para subirlo a la tienda.');
+      return;
+    }
     const m = new Map(changes.map(c => [String(c.id), c.patch]));
     setProducts(prev => prev.map(x => m.has(String(x.id)) ? { ...x, ...m.get(String(x.id)) } : x));
     setDirty(true); setShowBulk(false);
     setBulkMsg('✓ ' + changes.length + ' producto' + (changes.length === 1 ? '' : 's') + ' cambiado' + (changes.length === 1 ? '' : 's') + ' en el panel. Revisa y pulsa "☁️ Publicar cambios" para subirlos a la tienda.');
   };
+  const giftIds = giftIdsOf(home);
+  const setGiftIds = fn => { setHome(h => { const cur = giftIdsOf(h); const next = [...new Set((typeof fn === 'function' ? fn(cur) : fn).map(String))]; return { ...h, giftProductIds: next }; }); setDirty(true); };
   const toggleProd = p => { setProducts(prev => prev.map(x => x.id === p.id ? { ...x, available: !x.available } : x)); setDirty(true); };
   const deleteProd = p => { setProducts(prev => prev.filter(x => x.id !== p.id)); setDelConfirm(null); setDirty(true); };
   const moveProd = (p, dir) => {
@@ -12994,7 +13075,7 @@ function App() {
               );
             })()}
             {bulkMsg && <div role="status" aria-live="polite" data-testid="bulkMsg" style={{ fontSize: 13, fontWeight: 600, color: '#065F46', background: '#D1FAE5', borderRadius: 10, padding: '8px 12px', marginBottom: 12 }}>{bulkMsg}</div>}
-            {showBulk && <BulkEditModal products={products.filter(p => bulkSel.includes(String(p.id)))} categories={categories} stock={stock}
+            {showBulk && <BulkEditModal products={products.filter(p => bulkSel.includes(String(p.id)))} categories={categories} stock={stock} giftIds={giftIds}
               onApply={applyBulk} onSaveStock={saveStock} onClose={() => setShowBulk(false)} />}
             {recoMsg && <div role="status" aria-live="polite" data-testid="recoMsg" style={{ fontSize: 12, color: recoMsg.startsWith('✓') ? '#15803D' : '#7A6880', margin: '0 2px 10px' }}>{recoMsg}</div>}
 
@@ -13347,6 +13428,7 @@ function App() {
             texts={texts} setTexts={setTexts}
             campaign={campaign} setCampaign={setCampaign}
             payments={payments} setPayments={setPayments}
+            giftIds={giftIds} setGiftIds={setGiftIds}
             products={products} setProducts={setProducts}
             setDirty={setDirty}
           />
@@ -13385,7 +13467,7 @@ function App() {
           setSyncMsg('✓ Pedido guardado' + (saved.numero ? ' #' + saved.numero : '') + ' · ' + fmtUsd(saved.total) + (res.emailQueued ? ' · se le envió el correo de confirmación' : '') + (over ? ' · ojo: alguna pieza se vendió sin stock' : ''));
           setTimeout(() => setSyncMsg(m => (m && m.startsWith('✓ Pedido guardado') ? '' : m)), 8000);
         }} />}
-        {showModal && <ProductModal product={editProduct} token={session.token} categories={categories} materials={materials} fbSurcharges={fbSurcharges} fbMarkets={fbMarkets} allProducts={products} skuSeq={skuSeq} onSave={saveProduct} onClose={() => { setShowModal(false); setEditProd(null); }}
+        {showModal && <ProductModal product={editProduct} token={session.token} categories={categories} materials={materials} fbSurcharges={fbSurcharges} fbMarkets={fbMarkets} allProducts={products} skuSeq={skuSeq} onSave={saveProduct} inGifts={!!editProduct && giftIds.includes(String(editProduct.id))} onClose={() => { setShowModal(false); setEditProd(null); }}
           stockQty={editProduct ? (pendingStock[String(editProduct.id)] != null ? pendingStock[String(editProduct.id)] : stockOf(stock, editProduct.id)) : undefined} costInfo={editProduct ? costs[String(editProduct.id)] : undefined} margin={margin}
           onDupStock={(p, from, to) => { setStock(prev => ({ ...(prev || {}), [String(p.id)]: to })); setSyncMsg('✅ ' + (normalizeSku(p.sku) || p.name) + ': stock ' + from + ' → ' + to); setTimeout(() => setSyncMsg(''), 6000); }}
           onEnroll={p => { setEnrollOnly(String(p.id)); setShowEnroll(true); }} />}
@@ -13577,7 +13659,8 @@ if ('serviceWorker' in navigator) {
 // Arranque (wave 3) — va DESPUÉS de #app-src para poder leerlo. OJO: el CSP solo deja correr este script por su hash 'sha256-…' — si lo cambias,
 // corre `node tools/compile/compile.js` (actualiza el hash; el workflow compile.yml también lo hace).
 // 1) React: el vendorizado ya cargó arriba; si no, unpkg (mismo sha384).
-// 2) Hash SHA-256 del JSX de #app-src → /app.compiled.js?h=…: si trae ESE hash, se ejecuta (rápido).
+// 2) Hash SHA-256 del JSX de #app-src → baja /app.compiled.js?h=… como texto: si su 1.ª línea trae
+//    ESE hash, se ejecuta como script (rápido); el JSX y el compilado nunca corren los dos.
 // 3) Si no (falta, está atrasado o falla), Babel Standalone compila el JSX acá, como antes.
 (function () {
   var REACT = [['React', 'https://unpkg.com/react@18.3.1/umd/react.production.min.js', 'sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z'],
@@ -13605,12 +13688,14 @@ if ('serviceWorker' in navigator) {
     return p;
   }
   function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+  function runCode(code) {
+    var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    return load(url).then(function () { URL.revokeObjectURL(url); });
+  }
   function viaBabel(src) {
     window.__cacusaBoot = 'babel';
     return (window.Babel ? Promise.resolve() : load(BABEL[0], BABEL[1])).then(function () {
-      var code = window.Babel.transform(src, { presets: ['react'], sourceType: 'script' }).code;
-      var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      return load(url).then(function () { URL.revokeObjectURL(url); });
+      return runCode(window.Babel.transform(src, { presets: ['react'], sourceType: 'script' }).code);
     });
   }
   var src = document.getElementById('app-src').textContent;
@@ -13620,11 +13705,10 @@ if ('serviceWorker' in navigator) {
   Promise.all([ensureReact(), hashP]).then(function (r) {
     var h = r[1];
     if (!h) return viaBabel(src);
-    return load('/app.compiled.js?h=' + h.slice(0, 16)).then(function () {
-      var c = window.__cacusaCompiled;
-      if (c && c.hash === h && typeof c.run === 'function') { window.__cacusaBoot = 'compiled'; c.run(); return; }
+    return fetch('/app.compiled.js?h=' + h.slice(0, 16)).then(function (r) { return r.ok ? r.text() : ''; }, function () { return ''; }).then(function (code) {
+      if (code.indexOf('/*cacusa-hash:' + h + '*/') === 0) { window.__cacusaBoot = 'compiled'; return runCode(code); }
       return viaBabel(src);
-    }, function () { return viaBabel(src); });
+    });
   }).catch(function (e) { console.error('Arranque del panel:', e); window.__bootError(); });
 })();
 </script>

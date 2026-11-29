@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Panel precompilado (wave 3). index.html sigue siendo la fuente: este script toma el JSX de
 // <script type="text/x-cacusa-jsx" id="app-src">, lo compila con @babel/preset-react (clásico,
-// React.createElement) y lo minifica con terser en app.compiled.js, envuelto así:
-//   window.__cacusaCompiled = { hash: "<sha256 del JSX>", run: function () { …panel… } };
-// El arranque de index.html calcula el mismo hash del JSX que tiene adentro y SOLO ejecuta el
-// compilado si coincide; si no (compilado viejo, falta, falla), compila en el navegador con Babel
-// Standalone como antes. Así un app.compiled.js atrasado nunca corre código viejo.
+// React.createElement) y lo minifica con terser en app.compiled.js. La 1.ª línea es
+//   /*cacusa-hash:<sha256 del JSX>*/
+// El arranque de index.html baja el archivo como texto, calcula el mismo hash del JSX que tiene
+// adentro y SOLO lo ejecuta si coincide (como script clásico, mismo alcance global que con Babel);
+// si no (compilado viejo, falta, falla), compila en el navegador con Babel Standalone como antes.
+// Así un app.compiled.js atrasado nunca corre código viejo.
 //
 // También mantiene al día los hashes 'sha256-…' del CSP para los <script> en línea de index.html
 // (el CSP ya no permite 'unsafe-inline' en scripts). Si cambias uno de esos scripts chicos, corre:
@@ -65,13 +66,13 @@ function fixCsp(html) {
     presets: [['@babel/preset-react', { runtime: 'classic' }]],
     filename: 'index.jsx',
   });
-  const wrapped = 'window.__cacusaCompiled={hash:"' + hash + '",run:function(){\n' + out.code + '\n}};';
-  const min = await minify(wrapped, { ecma: 2020, compress: { passes: 1 }, mangle: true, format: { comments: false } });
-  if (!min.code || !min.code.includes(hash)) throw new Error('terser no devolvió el código esperado');
-  const compiled = '/* Generado por tools/compile/compile.js desde index.html — no editar a mano. */\n' + min.code + '\n';
+  // toplevel:false (default): los nombres globales (funciones y const de arriba) no se renombran.
+  const min = await minify(out.code, { ecma: 2020, compress: { passes: 1 }, mangle: true, format: { comments: false } });
+  if (!min.code) throw new Error('terser no devolvió código');
+  const compiled = '/*cacusa-hash:' + hash + '*/\n/* Generado por tools/compile/compile.js desde index.html — no editar a mano. */\n' + min.code + '\n';
   const htmlFixed = fixCsp(html);
   const prev = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : '';
-  const prevHash = (prev.match(/hash:"([0-9a-f]{64})"/) || [])[1];
+  const prevHash = (prev.match(/^\/\*cacusa-hash:([0-9a-f]{64})\*\//) || [])[1];
   const stale = prevHash !== hash, cspStale = htmlFixed !== html;
   console.log(`JSX ${(src.length / 1024).toFixed(0)} KB → app.compiled.js ${(compiled.length / 1024).toFixed(0)} KB (${Date.now() - t0} ms), hash ${hash.slice(0, 12)}…`);
   if (CHECK) {
