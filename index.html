@@ -1320,7 +1320,7 @@ function RefBadge({ n, style }) {
     style={{ fontSize: 10, fontWeight: 800, color: n ? '#15803D' : '#B45309', background: n ? '#DCFCE7' : '#FEF3C7', padding: '2px 7px', borderRadius: 99, whiteSpace: 'nowrap', ...style }}>◇ {n} foto{n === 1 ? '' : 's'} real{n === 1 ? '' : 'es'}</span>;
 }
 
-function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canUp, canDown, stockQty, onStockSave, refN, select, sortMode, hintId }) {
+function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canUp, canDown, stockQty, onStockSave, refN, select, sortMode, hintId, insight }) {
   const active = p.available !== false;
   return (
     <div data-testid="productCard" style={{ background: 'white', borderRadius: 18, overflow: 'hidden', boxShadow: select && select.checked ? '0 0 0 3px #9B5DE5' : '0 2px 14px rgba(0,0,0,.07)', opacity: active || select ? 1 : .52, transition: 'all .25s', display: 'flex', flexDirection: 'column', animation: 'fadeIn .3s ease' }}>
@@ -1357,6 +1357,7 @@ function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canU
           {p.oldPrice && <span style={{ fontSize: 12, color: '#707070', textDecoration: 'line-through' }}>${p.oldPrice}</span>}
         </div>
         {onStockSave && stockQty != null && <StockEditor productId={p.id} sku={p.sku} qty={stockQty} onSave={onStockSave} hintId={hintId} />}
+        <InsightLine insight={insight} />
         <div style={{ display: 'flex', gap: 5, marginTop: 4 }}>
           <button onClick={() => onToggle(p)} style={{ flex: 1, minHeight: 36, padding: '5px 0', background: active ? '#FEE2E2' : '#D1FAE5', color: active ? '#DC2626' : '#065F46', borderRadius: 8, fontSize: 11, fontWeight: 600, border: 'none', cursor: 'pointer' }}>
             {active ? 'Pausar' : 'Activar'}
@@ -11768,7 +11769,51 @@ function computeAttention(orders, products, stock, now = new Date()) {
   return { prep, prepTotal: prep.Nuevo + prep.Confirmado + prep['En proceso'], loversMissing, outIds, lowIds, stockReady: !!stock };
 }
 
-function HomeTab({ name, attention, sales, onGo, mobile, productsCount, dataState = 'ok', onRetry }) {
+// Wave 3 — reposición: velocidad = unidades vendidas en 30 y 90 días (pedidos que cuentan como
+// venta, cajas de Lovers incluidas: también gastan stock). Días de stock = stock ÷ velocidad (la de
+// 30 días si hubo ventas, si no la de 90). "Reponer" = menos de 14 días de stock, o agotada con
+// ventas en 30 días; con punto de reposición propio (privado, /reorder/set) manda ese: stock ≤ punto.
+// "Sin movimiento" = con stock y sin ventas en 90 días (las piezas creadas hace menos de 90 días no
+// cuentan: su id es la fecha de alta).
+const REORDER_DAYS = 14, STILL_DAYS = 90;
+function computeReorder(orders, products, stock, points = {}, now = Date.now()) {
+  const D = 86400000, u30 = new Map(), u90 = new Map();
+  for (const o of orders || []) {
+    if (!orderIsSale(o)) continue;
+    const t = orderTime(o);
+    if (!(t >= now - STILL_DAYS * D && t <= now)) continue;
+    for (const l of o.productos || []) {
+      if (!l || l.id == null || l.isCombo || l.manual) continue;
+      const id = String(l.id), q = lineQty(l);
+      u90.set(id, (u90.get(id) || 0) + q);
+      if (t >= now - 30 * D) u30.set(id, (u30.get(id) || 0) + q);
+    }
+  }
+  const info = {}, reorder = [], still = [];
+  if (!stock) return { info, reorder, still, ready: false };
+  for (const p of products || []) {
+    if (p.available === false) continue;
+    const id = String(p.id), q = stockOf(stock, id), a = u30.get(id) || 0, b = u90.get(id) || 0;
+    const rate = a > 0 ? a / 30 : b > 0 ? b / 90 : 0;
+    const days = rate > 0 ? Math.floor(q / rate) : null;
+    const pt = points && Number.isInteger(points[id]) ? points[id] : null;
+    const need = pt != null ? q <= pt : q <= 0 ? a > 0 : (days != null && days < REORDER_DAYS);
+    const isNew = Number(p.id) > 1e12 && Number(p.id) > now - STILL_DAYS * D;
+    const st = q > 0 && b === 0 && !isNew;
+    info[id] = { qty: q, u30: a, u90: b, days, point: pt, need, still: st };
+    if (need) reorder.push({ p, ...info[id] });
+    if (st) still.push({ p, ...info[id] });
+  }
+  reorder.sort((x, y) => (x.qty > 0) - (y.qty > 0) || (x.days == null ? 1e9 : x.days) - (y.days == null ? 1e9 : y.days) || y.u30 - x.u30);
+  return { info, reorder, still, ready: true };
+}
+function reorderText(r) {
+  if (!r) return '';
+  if (r.qty <= 0) return r.u30 ? 'Agotada · vendió ' + r.u30 + ' en 30 días' : 'Agotada';
+  if (r.days != null) return '≈ ' + r.days + ' día' + (r.days === 1 ? '' : 's') + ' de stock';
+  return '';
+}
+function HomeTab({ name, attention, sales, onGo, mobile, productsCount, dataState = 'ok', onRetry, reorder = null }) {
   const a = attention, today = sales.periods.today;
   // Wave 1: sin /load no se muestran ceros ("Todo al día", "$0.00") sino el error.
   const noData = dataState === 'error' || dataState === 'loading';
@@ -11810,8 +11855,25 @@ function HomeTab({ name, attention, sales, onGo, mobile, productsCount, dataStat
         {card('cobrar', { n: noData ? '—' : pc.count, label: 'Por cobrar', sub: noData ? offTxt : pc.count ? fmtUsd(pc.amount) + ' sin pago recibido' : 'Todo cobrado', accent: '#B45309', testid: 'homeCobrar' })}
         {card('out', { n: a.stockReady ? a.outIds.length : '—', label: 'Agotados', sub: 'Activos con stock 0', accent: '#DC2626', testid: 'homeOut' })}
         {card('low', { n: a.stockReady ? a.lowIds.length : '—', label: 'Se están acabando', sub: 'Queda 1 y se vendió en 30 días', accent: '#D97706', testid: 'homeLow' })}
+        {card('reponer', { n: reorder && reorder.ready ? reorder.reorder.length : '—', label: 'Reponer', sub: 'Menos de ' + REORDER_DAYS + ' días de stock o agotadas que se venden', accent: '#0F766E', testid: 'homeReorder' })}
+        {card('still', { n: reorder && reorder.ready ? reorder.still.length : '—', label: 'Sin movimiento', sub: 'Con stock y sin ventas en ' + STILL_DAYS + ' días', accent: '#64748B', testid: 'homeStill' })}
         {card('ventas', { n: noData ? '—' : fmtUsd(today.cur.revenue), label: 'Ventas de hoy', sub: noData ? offTxt : today.cur.count + ' pedido' + (today.cur.count === 1 ? '' : 's') + ' cobrado' + (today.cur.count === 1 ? '' : 's') + ' · vs. ayer: ' + d.txt, accent: '#A8862F', testid: 'homeSales' })}
       </div>
+      {reorder && reorder.ready && reorder.reorder.length > 0 && (
+        <section aria-labelledby="homeReorderTitle" data-testid="homeReorderList" style={{ background: 'white', borderRadius: 16, padding: '12px 14px', boxShadow: '0 1px 6px rgba(26,17,36,.06)', marginBottom: 16 }}>
+          <h2 id="homeReorderTitle" style={{ fontSize: 14, fontWeight: 800, color: '#1A1118', marginBottom: 6 }}>Reponer</h2>
+          <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column' }}>
+            {reorder.reorder.slice(0, 6).map(r => (
+              <li key={r.p.id} data-testid="reorderItem" data-id={r.p.id} style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 44, borderBottom: '1px solid #F5F0F7', fontSize: 13 }}>
+                <SkuChip sku={r.p.sku} />
+                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.p.name}</span>
+                <span style={{ fontSize: 12, fontWeight: 700, color: r.qty <= 0 ? '#B91C1C' : '#0F766E', whiteSpace: 'nowrap' }}>{reorderText(r)}</span>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => onGo('reponer')} style={{ minHeight: 44, marginTop: 4, fontWeight: 700, fontSize: 13, color: '#5B3F8A' }}>Ver las {reorder.reorder.length} en Productos ›</button>
+        </section>
+      )}
       <h2 style={{ fontSize: 12, fontWeight: 800, color: '#7A6880', letterSpacing: '.08em', textTransform: 'uppercase', margin: '0 2px 8px' }}>Accesos rápidos</h2>
       <div style={{ display: 'grid', gridTemplateColumns: mobile ? '1fr 1fr' : 'repeat(4, minmax(0, 1fr))', gap: 10 }}>
         {action('new', '+ Nuevo producto', '✦', true)}
@@ -11865,9 +11927,45 @@ function StockStepper({ productId, name, sku, qty, onSave, hintId }) {
   );
 }
 
+// Punto de reposición (wave 3), en el menú ⋯ del producto: privado (KV), no se publica.
+function ReorderPointEditor({ info, waitingN, onSave }) {
+  const [v, setV] = useState(info && info.point != null ? String(info.point) : '');
+  const [msg, setMsg] = useState('');
+  const save = async () => {
+    const t = v.trim();
+    const n = t === '' ? null : Number(t);
+    if (n != null && !(Number.isInteger(n) && n >= 0 && n <= 999)) { setMsg('Entero de 0 a 999, o vacío'); return; }
+    setMsg('…');
+    try { await onSave(n); setMsg('✓ Guardado'); } catch (e) { setMsg((e && e.status === 404) ? 'Falta pegar el Worker nuevo' : 'No se guardó'); }
+  };
+  return (
+    <div data-testid="reorderEditor" style={{ background: '#FAF7FB', borderRadius: 12, padding: '10px 12px' }}>
+      <div style={{ fontSize: 12.5, color: '#5B4A63', marginBottom: 6, lineHeight: 1.45 }}>
+        {info ? <>Vendió <strong>{info.u30}</strong> en 30 días y <strong>{info.u90}</strong> en 90.{info.qty > 0 && info.days != null ? ' Le quedan ≈ ' + info.days + ' días de stock.' : ''}</> : 'Sin datos de ventas.'}
+        {waitingN > 0 && <> <strong>{waitingN}</strong> persona{waitingN === 1 ? '' : 's'} espera{waitingN === 1 ? '' : 'n'} el aviso de que vuelva.</>}
+      </div>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <label htmlFor="reorderPt" style={{ fontSize: 13, fontWeight: 700 }}>Avisar para reponer cuando queden</label>
+        <input id="reorderPt" data-testid="reorderPt" className="adm-nospin" type="number" inputMode="numeric" min={0} max={999} value={v} onChange={e => setV(e.target.value)} placeholder="auto"
+          style={{ width: 70, height: 44, textAlign: 'center', border: '1.5px solid #E5DDEA', borderRadius: 10, fontSize: 15 }} />
+        <button type="button" data-testid="reorderSave" onClick={save} style={{ minHeight: 44, padding: '0 14px', borderRadius: 99, background: 'white', border: '1.5px solid #D9C9EE', color: '#5B3F8A', fontWeight: 700, fontSize: 13 }}>Guardar</button>
+        <span role="status" aria-live="polite" data-testid="reorderMsg" style={{ fontSize: 12, color: msg.startsWith('✓') ? '#15803D' : '#7A6880' }}>{msg}</span>
+      </div>
+      <div style={{ fontSize: 11, color: '#7A6880', marginTop: 4 }}>Vacío = automático (menos de {REORDER_DAYS} días de stock). Privado: no se publica en la tienda.</div>
+    </div>
+  );
+}
 // Fila compacta (vista de lista, ~68 px): miniatura, nombre, código, precio (con oferta), stock − / +,
 // punto de estado y "⋯". Tocar la fila abre Editar (en selección múltiple, la elige).
-function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, sortMode, onMoveUp, onMoveDown, canUp, canDown, hintId }) {
+function InsightLine({ insight }) {
+  if (!insight) return null;
+  return (
+    <span data-testid="productInsight" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+      {insight.map(x => <span key={x.t} data-wait={x.wait ? '1' : undefined} style={{ fontSize: 11, fontWeight: 700, color: x.wait ? '#7C2D12' : x.warn ? '#0F766E' : '#7A6880', background: x.wait ? '#FFEDD5' : x.warn ? '#CCFBF1' : 'transparent', borderRadius: 99, padding: x.warn || x.wait ? '1px 7px' : 0, whiteSpace: 'nowrap' }}>{x.t}</span>)}
+    </span>
+  );
+}
+function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, sortMode, onMoveUp, onMoveDown, canUp, canDown, hintId, insight }) {
   const active = p.available !== false;
   const promo = promoIsActive(p);
   const img = productImageUrl(p);
@@ -11898,6 +11996,7 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, so
               : <b style={{ fontSize: 13, color: '#A8862F', whiteSpace: 'nowrap' }}>${p.price}</b>}
             {refN > 0 && <span data-refs={refN} title={refN + ' foto' + (refN === 1 ? '' : 's') + ' real' + (refN === 1 ? '' : 'es') + ' aprendida' + (refN === 1 ? '' : 's') + ' por el identificador'} style={{ fontSize: 10, fontWeight: 800, color: '#15803D', background: '#DCFCE7', padding: '1px 6px', borderRadius: 99, whiteSpace: 'nowrap' }}>◇ {refN}<span style={SR_ONLY}> fotos reales</span></span>}
           </span>
+          <InsightLine insight={insight} />
         </span>
       </button>
       {sortMode ? (
@@ -11938,6 +12037,8 @@ function App() {
   const [orders, setOrders]           = useState([]);
   const [ordersSha, setOrdersSha]     = useState(null);
   const [stock, setStock]             = useState(null); // {id: n} — null = todavía sin cargar
+  const [reorderPts, setReorderPts]   = useState({});   // wave 3: punto de reposición privado por pieza
+  const [waiting, setWaiting]         = useState({});   // wave 3: personas esperando el aviso de "volvió"
   // Wave 1: estado de /load ('loading' | 'ok' | 'error' = nunca cargó | 'stale' = falló un refresco),
   // conflicto al publicar (409), avisos por pedido ("cambió en otro teléfono") y cola de cambios por pedido.
   const [dataState, setDataState]     = useState('loading');
@@ -12491,7 +12592,7 @@ function App() {
   // pantalla mostraba el cambio como si estuviera guardado).
   // Stock (18 nov): se lee del Worker (/stock/list) al entrar y al abrir Productos/Pedidos.
   const loadStock = async () => {
-    try { const r = await apiCall('stock/list', { token: session.token }); if (r && r.stock) { setStock(r.stock); flushPendingStock(r.stock); } }
+    try { const r = await apiCall('stock/list', { token: session.token }); if (r && r.stock) { setStock(r.stock); flushPendingStock(r.stock); if (r.reorder && typeof r.reorder === 'object') setReorderPts(r.reorder); if (r.waiting && typeof r.waiting === 'object') setWaiting(r.waiting); } }
     catch (e) { if (e && e.status === 401) sessionExpired(); else console.warn('stock/list:', e && e.message); }
   };
   const loadCosts = async () => {
@@ -12614,11 +12715,26 @@ function App() {
   const liveOrders = orders.filter(o => !o.archivado); // wave 1: archivados fuera de todo, salvo su vista
   const attention = computeAttention(liveOrders, products, stock);
   const outSet = new Set(attention.outIds), lowSet = new Set(attention.lowIds);
+  const reorderInfo = computeReorder(liveOrders, products, stock, reorderPts);
+  const insightOf = p => {
+    const r = reorderInfo.info[String(p.id)], w = waiting[String(p.id)] || 0;
+    const parts = [];
+    if (r && r.qty > 0 && r.days != null) parts.push({ t: '≈ ' + r.days + ' día' + (r.days === 1 ? '' : 's') + ' de stock', warn: r.need });
+    else if (r && r.need && r.qty > 0) parts.push({ t: 'Reponer', warn: true });
+    if (r && r.qty <= 0 && w > 0) parts.push({ t: w + ' esperando aviso', warn: true, wait: true });
+    return parts.length ? parts : null;
+  };
+  const saveReorderPoint = async (id, point) => {
+    const r = await apiCall('reorder/set', { token: session.token, id: String(id), point });
+    if (r && r.reorder) setReorderPts(r.reorder);
+  };
   const filtered = products.filter(p => {
     if (filter !== 'all' && p.category !== filter) return false;
     if (search && !productMatchesSearch(p, search)) return false;
     if (stockFilter === 'out' && !outSet.has(String(p.id))) return false;
     if (stockFilter === 'low' && !lowSet.has(String(p.id))) return false;
+    if (stockFilter === 'reorder' && !(reorderInfo.info[String(p.id)] || {}).need) return false;
+    if (stockFilter === 'still' && !(reorderInfo.info[String(p.id)] || {}).still) return false;
     return true;
   });
   const pendingOrders = liveOrders.filter(o => ['Nuevo', 'Confirmado', 'En proceso'].includes(o.estado || 'Nuevo')).length;
@@ -12636,6 +12752,7 @@ function App() {
     else if (key === 'cobrar') { setOrdersView('active'); setLoteOnly(false); setLoversMissingOnly(false); setPagoPendOnly(true); setHistSearch(''); go('orders'); }
     else if (key === 'lovers') { setOrdersView('active'); setLoteOnly(false); setLoversMissingOnly(true); setHistSearch(''); go('orders'); }
     else if (key === 'out' || key === 'low') { setStockFilter(key); setFilter('all'); setSearch(''); go('products'); }
+    else if (key === 'reponer' || key === 'still') { setStockFilter(key === 'reponer' ? 'reorder' : 'still'); setFilter('all'); setSearch(''); go('products'); }
     else if (key === 'ventas') go('ventas');
     else if (key === 'new') { go('products'); openNewProduct(); }
     else if (key === 'addpiece') {
@@ -12802,7 +12919,7 @@ function App() {
         {/* ── Inicio ── */}
         {activeTab === 'home' && (
           <HomeTab name={String(session.name || USERS[session.username].name || '').split(' ')[0]} attention={attention} sales={computeSales(liveOrders, products)} onGo={homeGo} mobile={isMobile} productsCount={products.length}
-            dataState={dataState} onRetry={() => { setDataState('loading'); loadData(); }} />
+            dataState={dataState} onRetry={() => { setDataState('loading'); loadData(); }} reorder={reorderInfo} />
         )}
 
         {/* ── Products tab ── */}
@@ -12840,7 +12957,7 @@ function App() {
             {stockFilter !== 'all' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
                 <span data-testid="stockFilterChip" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: stockFilter === 'out' ? '#FEE2E2' : '#FEF3C7', color: stockFilter === 'out' ? '#B91C1C' : '#92400E', borderRadius: 99, padding: '0 4px 0 12px', fontSize: 13, fontWeight: 700, minHeight: 36 }}>
-                  {stockFilter === 'out' ? 'Solo agotados' : 'Solo los que se están acabando'} ({filtered.length})
+                  {{ out: 'Solo agotados', low: 'Solo los que se están acabando', reorder: 'Reponer', still: 'Sin movimiento en ' + STILL_DAYS + ' días' }[stockFilter]} ({filtered.length})
                   <button type="button" onClick={() => setStockFilter('all')} aria-label="Quitar filtro de stock" style={{ width: 32, height: 32, borderRadius: '50%', color: 'inherit', fontWeight: 800 }}>✕</button>
                 </span>
               </div>
@@ -12916,7 +13033,7 @@ function App() {
                   onStockSave: stock ? saveStock : null,
                   refN: refCounts ? (refCounts[String(p.id)] || 0) : null,
                   select: bulkMode ? { checked: bulkSel.includes(String(p.id)), onChange: () => setBulkSel(s => s.includes(String(p.id)) ? s.filter(x => x !== String(p.id)) : [...s, String(p.id)]) } : null,
-                  sortMode, hintId: 'stockHint'
+                  sortMode, hintId: 'stockHint', insight: insightOf(p)
                 };
               };
               return prodView === 'list' ? (
@@ -13425,6 +13542,7 @@ function App() {
               <button type="button" style={SHEET_ITEM} onClick={() => { toggleProd(p); setRowMenu(null); }}>
                 <span aria-hidden="true" style={SHEET_GLYPH}>{active ? '❙❙' : '▷'}</span>{active ? 'Pausar (ocultar de la tienda)' : 'Activar (mostrar en la tienda)'}
               </button>
+              {stock && <ReorderPointEditor info={reorderInfo.info[String(p.id)]} waitingN={waiting[String(p.id)] || 0} onSave={pt => saveReorderPoint(p.id, pt)} />}
               <button type="button" style={{ ...SHEET_ITEM, color: '#B91C1C', background: '#FEF2F2' }} onClick={() => { setRowMenu(null); setDelConfirm(p); }}>
                 <span aria-hidden="true" style={{ ...SHEET_GLYPH, color: '#B91C1C' }}>✕</span>Eliminar
               </button>
