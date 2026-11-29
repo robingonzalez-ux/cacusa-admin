@@ -10834,41 +10834,250 @@ function customersCsv(list) {
   const rows = list.map(c => [c.name, c.email, c.phone, c.total.toFixed(2), c.orders, Number.isFinite(c.last) ? localDayKey(c.last) : '', c.lovers ? 'si' : 'no', c.lang]);
   return '﻿' + [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
-function CustomersTab({ orders }) {
+// Wave 3: ficha de la clienta (pedidos, Lovers, idioma, etiquetas y notas privadas). Las notas viven
+// en el Worker (crm:<id> en KV), con id = primeros 32 hex del SHA-256 de la llave de la clienta.
+async function crmIdOf(key) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+}
+// Llave principal (correo) y alternativa (teléfono) de una clienta.
+function crmKeysOf(c) {
+  const tel = String(c.phone || '').replace(/\D/g, '');
+  const keys = [];
+  if (c.email) keys.push('e:' + c.email);
+  if (tel.length >= 7) keys.push('t:' + tel);
+  return keys;
+}
+function loversMatch(c, subs) {
+  if (!subs) return null;
+  const tel = String(c.phone || '').replace(/\D/g, '').slice(-9);
+  let best = null;
+  for (const s of Object.values(subs)) {
+    if (!s || typeof s !== 'object') continue;
+    const em = String(s.email || '').trim().toLowerCase();
+    const st = String(s.telefono || '').replace(/\D/g, '').slice(-9);
+    if ((c.email && em === c.email) || (tel.length >= 7 && st === tel)) { if (!best || s.estado_pago === 'activo') best = s; }
+  }
+  return best;
+}
+const LOVERS_ESTADO_LABEL = { activo: 'Activa', pausado: 'En pausa', vencido: 'Vencida', cancelado: 'Cancelada', pendiente: 'Pendiente de pago', pago_fallido: 'Pago fallido' };
+const CRM_SEGMENTS = [
+  ['all', 'Todas'],
+  ['recuperar', 'Para recuperar'],
+  ['vip', 'VIP (10 % que más gasta)'],
+  ['nuevas', 'Nuevas este mes'],
+  ['loversActivas', '♡ Lovers activas'],
+  ['repeat', 'Recurrentes (2+ pedidos)'],
+  ['inactive', 'Inactivas (+' + CRM_INACTIVE_DAYS + ' días)'],
+];
+const CRM_SEG_HINT = {
+  recuperar: 'Compraron 1 sola vez, hace entre 60 y 120 días.',
+  vip: 'El 10 % de clientas que más gastó (sin cajas de Lovers).',
+  nuevas: 'Su primera compra fue este mes.',
+  loversActivas: 'Con la suscripción de Cacusa Lovers activa.',
+};
+// Segmentos de wave 3. VIP = 10 % superior por gasto (mínimo 1 si alguien gastó).
+function crmSegment(list, seg, now = Date.now()) {
+  const D = 86400000;
+  if (seg === 'recuperar') return list.filter(c => c.orders === 1 && Number.isFinite(c.last) && now - c.last >= 60 * D && now - c.last <= 120 * D);
+  if (seg === 'vip') {
+    const paid = list.filter(c => c.total > 0).sort((a, b) => b.total - a.total);
+    const top = new Set(paid.slice(0, Math.ceil(paid.length * 0.1)).map(c => c.key));
+    return list.filter(c => top.has(c.key));
+  }
+  if (seg === 'nuevas') { const m = monthStart(new Date(now)).getTime(); return list.filter(c => Number.isFinite(c.first) && c.first >= m); }
+  if (seg === 'loversActivas') return list.filter(c => c.loversEstado === 'activo');
+  return null;
+}
+function CustomerProfile({ c, orders, rec, token, mobile, onClose, onSaved, onOpenOrder }) {
+  const [note, setNote] = useState(rec ? rec.note : '');
+  const [tags, setTags] = useState(rec ? rec.tags : []);
+  const [tagIn, setTagIn] = useState('');
+  const [state, setState] = useState('');
+  const base = useRef(rec ? rec.updatedAt : '');
+  const myOrders = React.useMemo(() => {
+    const ids = new Set(c.orderIds);
+    return (orders || []).filter(o => ids.has(o.id)).sort((a, b) => (orderTime(b) || 0) - (orderTime(a) || 0));
+  }, [orders, c]);
+  const shop = myOrders.filter(o => !isLoversBox(o));
+  const avg = shop.length ? c.total / shop.length : 0;
+  const tel = String(c.phone || '').replace(/\D/g, '');
+  const dirty = note !== (rec ? rec.note : '') || JSON.stringify(tags) !== JSON.stringify(rec ? rec.tags : []);
+  const addTag = () => {
+    const t = tagIn.replace(/,/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 24);
+    if (t && !tags.some(x => x.toLowerCase() === t.toLowerCase()) && tags.length < 12) setTags([...tags, t]);
+    setTagIn('');
+  };
+  const save = async () => {
+    setState('saving');
+    try {
+      const ids = await Promise.all(crmKeysOf(c).map(crmIdOf));
+      const r = await apiCall('crm/note', { token, id: ids[0], ...(ids[1] && c.altHasRec ? { alt: ids[1] } : {}), note, tags, baseUpdatedAt: base.current || '' });
+      base.current = r.rec ? r.rec.updatedAt : '';
+      onSaved(c, ids[0], r.rec, ids[1]);
+      setState('ok');
+    } catch (e) {
+      if (e && e.status === 409 && e.data) {
+        const cur = e.data.current;
+        base.current = cur ? cur.updatedAt : '';
+        setState('Otra persona cambió esta ficha mientras la editabas' + (cur ? ' (' + (cur.updatedBy || '') + '): su nota es "' + String(cur.note || '').slice(0, 80) + '". Revisa y vuelve a guardar.' : '. Vuelve a guardar.'));
+      } else setState((e && e.status === 404) ? 'El Worker todavía no tiene las notas (falta pegar la versión nueva).' : 'No se guardó: ' + ((e && e.message) || 'error'));
+    }
+  };
+  const stat = (label, value, tid) => (
+    <div style={{ background: '#FAF7FB', borderRadius: 12, padding: '8px 10px', minWidth: 0 }}>
+      <div style={{ fontSize: 11, color: '#7A6880', fontWeight: 700 }}>{label}</div>
+      <div data-testid={tid} style={{ fontSize: 15, fontWeight: 800, color: '#1A1118', overflowWrap: 'anywhere' }}>{value}</div>
+    </div>
+  );
+  const fd = t => Number.isFinite(t) ? fmtDay(t, { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
+  const btn = { minHeight: 44, padding: '0 14px', borderRadius: 99, fontWeight: 700, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 };
+  return (
+    <Sheet title={c.name || 'Sin nombre'} onClose={onClose} mobile={mobile} testid="crmProfile" maxWidth={560}>
+      <div style={{ fontSize: 12, color: '#7A6880', marginTop: -6, marginBottom: 10, overflowWrap: 'anywhere' }}>{[c.email, c.phone].filter(Boolean).join(' · ')}</div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        {tel.length >= 7 && <a data-testid="crmWa" href={'https://wa.me/' + tel} target="_blank" rel="noopener noreferrer" style={{ ...btn, background: '#DCFCE7', color: '#166534' }}><SvgChat /> WhatsApp</a>}
+        {c.email && <a data-testid="crmMail" href={'mailto:' + c.email} style={{ ...btn, background: '#F3EFF5', color: '#5B3F8A' }}>✉ Correo</a>}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(110px,1fr))', gap: 8, marginBottom: 12 }}>
+        {stat('Total gastado', fmtUsd(c.total), 'crmTotal')}
+        {stat('Pedidos', c.orders, 'crmOrders')}
+        {stat('Ticket promedio', shop.length ? fmtUsd(avg) : '—', 'crmAvg')}
+        {stat('Primera compra', fd(c.first), 'crmFirst')}
+        {stat('Última compra', fd(c.last), 'crmLast')}
+        {stat('Idioma', c.lang === 'en' ? 'Inglés' : 'Español', 'crmLang')}
+      </div>
+      <div data-testid="crmLovers" style={{ fontSize: 13, marginBottom: 12, color: '#5B4A63' }}>
+        <strong>Cacusa Lovers:</strong> {c.loversEstado ? (LOVERS_ESTADO_LABEL[c.loversEstado] || c.loversEstado) + (c.loversPlan ? ' · ' + (loversPeriodo(c.loversPlan) === 'anual' ? 'anual' : 'mensual') : '') : c.lovers ? 'recibió cajas (sin ficha activa)' : 'no'}
+      </div>
+      <div style={{ marginBottom: 12 }}>
+        <div style={{ fontSize: 13, fontWeight: 800, marginBottom: 6 }}>Etiquetas</div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }} data-testid="crmTags">
+          {tags.map(t => (
+            <span key={t} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: '#FCE8F3', color: '#B83A6C', borderRadius: 99, padding: '0 2px 0 10px', fontSize: 12, fontWeight: 700, minHeight: 32 }}>
+              {t}<button type="button" aria-label={'Quitar etiqueta ' + t} onClick={() => setTags(tags.filter(x => x !== t))} style={{ width: 32, height: 32, color: 'inherit', fontWeight: 800 }}>✕</button>
+            </span>
+          ))}
+          {!tags.length && <span style={{ fontSize: 12, color: '#7A6880' }}>Sin etiquetas.</span>}
+        </div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <label htmlFor="crmTagIn" style={SR_ONLY}>Nueva etiqueta</label>
+          <input id="crmTagIn" data-testid="crmTagIn" value={tagIn} onChange={e => setTagIn(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addTag(); } }} placeholder="Ej. regalo, talla 7, dorado" maxLength={24}
+            style={{ flex: 1, minWidth: 0, height: 44, padding: '0 12px', border: '1.5px solid #E5DDEA', borderRadius: 10, fontSize: 14 }} />
+          <button type="button" data-testid="crmTagAdd" onClick={addTag} style={{ ...btn, background: 'white', border: '1.5px solid #D9C9EE', color: '#5B3F8A' }}>+ Agregar</button>
+        </div>
+      </div>
+      <div style={{ marginBottom: 12 }}>
+        <label htmlFor="crmNote" style={{ display: 'block', fontSize: 13, fontWeight: 800, marginBottom: 6 }}>Notas privadas</label>
+        <textarea id="crmNote" data-testid="crmNote" rows={4} maxLength={2000} value={note} onChange={e => setNote(e.target.value)} placeholder="Gustos, tallas, fechas especiales… Solo lo ven Tita y Robin."
+          style={{ width: '100%', padding: '10px 12px', border: '1.5px solid #E5DDEA', borderRadius: 10, fontSize: 14, resize: 'vertical', lineHeight: 1.45 }} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+          <button type="button" data-testid="crmSave" disabled={!dirty || state === 'saving'} onClick={save}
+            style={{ ...btn, border: 'none', background: dirty ? 'linear-gradient(135deg,#C0336E,#9B5DE5)' : '#C9B8D3', color: 'white' }}>{state === 'saving' ? 'Guardando…' : 'Guardar nota y etiquetas'}</button>
+          <span role="status" aria-live="polite" data-testid="crmSaveMsg" style={{ fontSize: 12, color: state === 'ok' ? '#15803D' : '#B91C1C', flex: 1, minWidth: 160 }}>{state === 'ok' ? '✓ Guardado' : state === 'saving' ? '' : state}</span>
+        </div>
+        {rec && rec.updatedBy && <div style={{ fontSize: 11, color: '#7A6880', marginTop: 4 }}>Última edición: {rec.updatedBy === 'robin.gonzalez' ? 'Robin' : rec.updatedBy === 'tita.jaramillo' ? 'Tita' : rec.updatedBy}{rec.updatedAt ? ' · ' + fmtDay(Date.parse(rec.updatedAt)) : ''}</div>}
+      </div>
+      <div>
+        <div style={{ fontSize: 13, fontWeight: 800, marginBottom: 6 }}>Pedidos ({myOrders.length})</div>
+        <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 }} data-testid="crmOrderList">
+          {myOrders.map(o => (
+            <li key={o.id}>
+              <button type="button" data-testid="crmOrder" onClick={() => onOpenOrder(o)}
+                style={{ width: '100%', minHeight: 48, display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', background: '#FAF7FB', borderRadius: 10, textAlign: 'left', fontFamily: 'inherit', color: '#1A1118' }}>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ fontWeight: 800, fontSize: 13 }}>{orderLabel(o)}</span>
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#7A6880' }}>{fd(orderTime(o))} · {o.estado || 'Nuevo'}{isLoversBox(o) ? ' · caja Lovers' : ''}</span>
+                </span>
+                <strong style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{isLoversBox(o) ? '♡' : fmtUsd(orderTotal(o))}</strong>
+                <span aria-hidden="true" style={{ color: '#9A8AA3' }}>›</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Sheet>
+  );
+}
+function CustomersTab({ orders, token, loversSubs = null, onOpenOrder = () => {}, onGo = () => {} }) {
   const [seg, setSeg] = useState('all');
   const [lov, setLov] = useState('all');
   const [q, setQ] = useState('');
   const [sort, setSort] = useState('total');
   const [msg, setMsg] = useState('');
-  const { list, noKey } = React.useMemo(() => buildCustomers(orders), [orders]);
-  const filtered = filterCustomers(list, { seg, lov, q }).slice().sort((a, b) =>
-    sort === 'last' ? (b.last || 0) - (a.last || 0) : sort === 'orders' ? b.orders - a.orders || b.total - a.total : sort === 'name' ? a.name.localeCompare(b.name, 'es') : b.total - a.total || b.orders - a.orders);
+  const [notes, setNotes] = useState({});      // id → { note, tags, updatedAt, updatedBy }
+  const [idsOf, setIdsOf] = useState({});      // key de clienta → [id principal, id alterno]
+  const [open, setOpen] = useState(null);
+  const mobile = useIsMobile();
+  const { list: rawList, noKey } = React.useMemo(() => buildCustomers(orders), [orders]);
+  const list = React.useMemo(() => rawList.map(c => {
+    const s = loversMatch(c, loversSubs);
+    const ids = idsOf[c.key] || [];
+    const rec = (ids[0] && notes[ids[0]]) || (ids[1] && notes[ids[1]]) || null;
+    return { ...c, loversEstado: s ? s.estado_pago || '' : '', loversPlan: s ? s.plan || '' : '', rec, altHasRec: !!(ids[1] && notes[ids[1]]), tags: rec ? rec.tags : [] };
+  }), [rawList, loversSubs, notes, idsOf]);
+  // Notas: ids de todas las clientas y una lectura en bloque.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const map = {};
+        for (const c of rawList) map[c.key] = await Promise.all(crmKeysOf(c).map(crmIdOf));
+        if (!alive) return;
+        setIdsOf(map);
+        const all = [...new Set(Object.values(map).flat())];
+        const got = {};
+        for (let i = 0; i < all.length; i += 1000) { const r = await apiCall('crm/get', { token, ids: all.slice(i, i + 1000) }); Object.assign(got, (r && r.notes) || {}); }
+        if (alive) setNotes(got);
+      } catch (_) { /* Worker sin /crm/get todavía: la ficha funciona sin notas guardadas */ }
+    })();
+    return () => { alive = false; };
+  }, [rawList, token]);
+  const segList = crmSegment(list, seg);
+  const base = segList || filterCustomers(list, { seg });
+  const terms = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = filterCustomers(base, { lov, q: '' }).filter(c => !terms.length || terms.every(t => [c.name, c.email, c.phone, ...(c.tags || [])].join(' ').toLowerCase().includes(t) || (/\d{3,}/.test(t) && String(c.phone).replace(/\D/g, '').includes(t.replace(/\D/g, '')))))
+    .slice().sort((a, b) => sort === 'last' ? (b.last || 0) - (a.last || 0) : sort === 'orders' ? b.orders - a.orders || b.total - a.total : sort === 'name' ? a.name.localeCompare(b.name, 'es') : b.total - a.total || b.orders - a.orders);
+  const emails = [...new Set(filtered.map(c => c.email).filter(Boolean))];
+  const copyEmails = async () => {
+    try { await navigator.clipboard.writeText(emails.join(', ')); setMsg('✓ Copiados ' + emails.length + ' correo' + (emails.length === 1 ? '' : 's') + '. Úsalos solo para escribirles a ellas, sin compartirlos.'); }
+    catch (_) { setMsg('No se pudo copiar al portapapeles en este navegador.'); }
+  };
   const exportCsv = () => {
     const url = URL.createObjectURL(new Blob([customersCsv(filtered)], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a'); a.href = url; a.download = 'clientas-' + localDayKey(Date.now()) + '.csv';
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
     setMsg('✓ Descargado: ' + filtered.length + ' clienta' + (filtered.length === 1 ? '' : 's') + '.');
   };
-  const pill = on => ({ fontSize: 12, fontWeight: 700, padding: '7px 12px', borderRadius: 99, cursor: 'pointer', border: on ? '1.5px solid #E8508A' : '1.5px solid #E5DDEA', background: on ? '#FCE8F3' : 'white', color: on ? '#B83A6C' : '#5B4A63' });
+  const onSaved = (c, id, rec, altId) => setNotes(n => { const x = { ...n }; if (rec) x[id] = rec; else delete x[id]; if (altId && c.altHasRec) delete x[altId]; return x; });
+  const pill = on => ({ fontSize: 12, fontWeight: 700, minHeight: 36, padding: '0 12px', borderRadius: 99, cursor: 'pointer', border: on ? '1.5px solid #E8508A' : '1.5px solid #E5DDEA', background: on ? '#FCE8F3' : 'white', color: on ? '#B83A6C' : '#5B4A63', flexShrink: 0, whiteSpace: 'nowrap' });
   const th = { textAlign: 'left', padding: '8px 10px', fontSize: 11, color: '#7A6880', fontWeight: 800, whiteSpace: 'nowrap', borderBottom: '1px solid #EDE8EA' };
   const td = { padding: '8px 10px', fontSize: 13, borderBottom: '1px solid #F5F0F7', verticalAlign: 'top' };
+  const fd = t => Number.isFinite(t) ? fmtDay(t, { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
+  const tagChips = c => (c.tags || []).slice(0, 3).map(t => <span key={t} style={{ fontSize: 10.5, fontWeight: 700, color: '#B83A6C', background: '#FCE8F3', borderRadius: 99, padding: '1px 7px' }}>{t}</span>);
+  const openC = list.find(c => open && c.key === open);
   return (
     <div data-testid="customersTab">
       <div style={{ fontWeight: 800, fontSize: 18, color: '#1A1118', marginBottom: 6 }}>Clientas</div>
       <p style={{ fontSize: 12, color: '#7A6880', marginBottom: 12, lineHeight: 1.5 }}>
-        Armado con los pedidos del panel (menos los Cancelados), una fila por correo o, si no hay correo, por teléfono. Total gastado sin las cajas de Lovers ($0 en el pedido).
+        Armado con los pedidos del panel (menos los Cancelados), una ficha por correo o, si no hay correo, por teléfono. Total gastado sin las cajas de Lovers ($0 en el pedido). Toca una clienta para ver su ficha, sus pedidos y tus notas.
         {noKey ? ' ' + noKey + ' pedido' + (noKey === 1 ? '' : 's') + ' sin correo ni teléfono no aparece' + (noKey === 1 ? '' : 'n') + '.' : ''}
       </p>
       <div style={{ position: 'relative', marginBottom: 10 }}>
         <label htmlFor="crmSearch" style={SR_ONLY}>Buscar clientas</label>
-        <input id="crmSearch" value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nombre, correo o teléfono…"
-          style={{ width: '100%', padding: '10px 14px', border: '1.5px solid #e4e4e4', borderRadius: 10, fontSize: 14, outline: 'none', background: 'white' }} />
+        <input id="crmSearch" value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nombre, correo, teléfono o etiqueta…"
+          style={{ width: '100%', height: 44, padding: '0 14px', border: '1.5px solid #e4e4e4', borderRadius: 10, fontSize: 15, outline: 'none', background: 'white' }} />
       </div>
-      <div role="group" aria-label="Segmento" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-        {[['all', 'Todas'], ['repeat', 'Recurrentes (2+ pedidos)'], ['top', 'Top ' + CRM_TOP_N + ' por gasto'], ['inactive', 'Inactivas (+' + CRM_INACTIVE_DAYS + ' días)']].map(([k, t]) => (
-          <button type="button" key={k} aria-pressed={seg === k} onClick={() => setSeg(k)} style={pill(seg === k)}>{t}</button>
-        ))}
+      <div role="group" aria-label="Segmento" className="adm-scrollx" style={{ display: 'flex', gap: 6, flexWrap: mobile ? 'nowrap' : 'wrap', overflowX: mobile ? 'auto' : 'visible', margin: mobile ? '0 -12px 8px' : '0 0 8px', padding: mobile ? '2px 12px' : 0 }}>
+        {CRM_SEGMENTS.map(([k, t]) => <button type="button" key={k} data-seg={k} aria-pressed={seg === k} onClick={() => setSeg(k)} style={pill(seg === k)}>{t}</button>)}
       </div>
+      {seg !== 'all' && (
+        <div data-testid="crmSegBar" style={{ ...MGMT_CARD, padding: 12, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ flex: 1, minWidth: 180, fontSize: 12.5, color: '#5B4A63' }}>{CRM_SEG_HINT[seg] || ''} <strong>{filtered.length}</strong> clienta{filtered.length === 1 ? '' : 's'}, {emails.length} con correo.</span>
+          <button type="button" data-testid="crmCopyEmails" disabled={!emails.length} onClick={copyEmails} style={{ minHeight: 40, padding: '0 14px', borderRadius: 99, background: 'white', border: '1.5px solid #D9C9EE', color: '#5B3F8A', fontWeight: 700, fontSize: 12.5 }}>Copiar correos</button>
+          {seg === 'loversActivas' && <button type="button" data-testid="crmToMarketing" onClick={() => onGo('marketing')} style={{ minHeight: 40, padding: '0 14px', borderRadius: 99, background: 'white', border: '1.5px solid #D9C9EE', color: '#5B3F8A', fontWeight: 700, fontSize: 12.5 }}>Escribirles desde Correos de marketing ›</button>}
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
         <div role="group" aria-label="Cacusa Lovers" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           {[['all', 'Lovers y no Lovers'], ['yes', '♡ Solo Lovers'], ['no', 'Sin Lovers']].map(([k, t]) => (
@@ -10876,42 +11085,66 @@ function CustomersTab({ orders }) {
           ))}
         </div>
         <label htmlFor="crmSort" style={{ fontSize: 12, fontWeight: 700, color: '#5B4A63', marginLeft: 4 }}>Ordenar:</label>
-        <select id="crmSort" value={sort} onChange={e => setSort(e.target.value)} style={{ padding: '6px 8px', border: '1.5px solid #E5DDEA', borderRadius: 8, fontSize: 12, background: 'white' }}>
+        <select id="crmSort" value={sort} onChange={e => setSort(e.target.value)} style={{ minHeight: 36, padding: '0 8px', border: '1.5px solid #E5DDEA', borderRadius: 8, fontSize: 12, background: 'white' }}>
           <option value="total">Total gastado</option><option value="last">Última compra</option><option value="orders">N.º de pedidos</option><option value="name">Nombre</option>
         </select>
       </div>
       <div style={{ ...MGMT_CARD, marginBottom: 12, display: 'flex', gap: 10, alignItems: 'flex-start', flexWrap: 'wrap', background: '#FFFBEB', border: '1px solid #FDE68A' }}>
-        <div style={{ flex: 1, minWidth: 220, fontSize: 12, color: '#92400E', lineHeight: 1.5 }} id="crmPrivacy">
-          <strong>Datos personales.</strong> El CSV trae nombre, correo y teléfono de clientas reales: guárdalo solo en tu equipo, no lo compartas ni lo subas a grupos o drives públicos, y bórralo al terminar.
-          Para campañas escribe solo a quienes aceptaron recibir correos y respeta las bajas (la pestaña ✉ Marketing ya las respeta sola).
+        <div style={{ flex: 1, minWidth: 200, fontSize: 12, color: '#92400E', lineHeight: 1.5 }} id="crmPrivacy">
+          <strong>Datos personales.</strong> El CSV y los correos copiados son de clientas reales: guárdalos solo en tu equipo, no los compartas ni los subas a grupos o drives públicos, y bórralos al terminar.
+          Para campañas escribe solo a quienes aceptaron recibir correos y respeta las bajas (la pestaña Correos de marketing ya las respeta sola).
         </div>
         <button type="button" onClick={exportCsv} disabled={!filtered.length} aria-describedby="crmPrivacy" data-testid="crmExport"
-          style={{ padding: '9px 16px', borderRadius: 99, border: 'none', background: filtered.length ? 'linear-gradient(135deg,#E8508A,#9B5DE5)' : '#ddd', color: 'white', fontWeight: 700, fontSize: 13, cursor: filtered.length ? 'pointer' : 'default', whiteSpace: 'nowrap' }}>
+          style={{ minHeight: 40, padding: '0 16px', borderRadius: 99, border: 'none', background: filtered.length ? 'linear-gradient(135deg,#E8508A,#9B5DE5)' : '#ddd', color: 'white', fontWeight: 700, fontSize: 13, cursor: filtered.length ? 'pointer' : 'default', whiteSpace: 'nowrap' }}>
           ⬇ Exportar {filtered.length} a CSV
         </button>
       </div>
-      <div role="status" aria-live="polite" style={{ fontSize: 12, color: '#15803D', minHeight: msg ? 18 : 0, marginBottom: msg ? 6 : 0 }}>{msg}</div>
+      <div role="status" aria-live="polite" data-testid="crmMsg" style={{ fontSize: 12, color: msg.startsWith('✓') ? '#15803D' : '#B91C1C', minHeight: msg ? 18 : 0, marginBottom: msg ? 6 : 0 }}>{msg}</div>
       <div style={{ fontSize: 12, color: '#7A6880', marginBottom: 6 }} data-testid="crmCount">{filtered.length} de {list.length} clientas</div>
-      <div style={{ background: 'white', borderRadius: 12, overflowX: 'auto', boxShadow: '0 1px 6px rgba(0,0,0,.05)' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640 }} data-testid="crmTable">
-          <caption style={SR_ONLY}>Lista de clientas</caption>
-          <thead><tr><th scope="col" style={th}>Nombre</th><th scope="col" style={{ ...th, textAlign: 'right' }}>Total gastado</th><th scope="col" style={{ ...th, textAlign: 'right' }}>Pedidos</th><th scope="col" style={th}>Última compra</th><th scope="col" style={th}>Lovers</th><th scope="col" style={th}>Idioma</th></tr></thead>
-          <tbody>
-            {filtered.slice(0, 500).map(c => (
-              <tr key={c.key}>
-                <td style={td}><div style={{ fontWeight: 700 }}>{c.name || 'Sin nombre'}</div><div style={{ fontSize: 11, color: '#7A6880', wordBreak: 'break-all' }}>{[c.email, c.phone].filter(Boolean).join(' · ')}</div></td>
-                <td style={{ ...td, textAlign: 'right', fontWeight: 700 }}>{fmtUsd(c.total)}</td>
-                <td style={{ ...td, textAlign: 'right' }}>{c.orders}</td>
-                <td style={{ ...td, whiteSpace: 'nowrap' }}>{Number.isFinite(c.last) ? fmtDay(c.last, { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</td>
-                <td style={td}>{c.lovers ? '♡ Sí' : 'No'}</td>
-                <td style={td}>{c.lang === 'en' ? 'EN' : 'ES'}</td>
-              </tr>
-            ))}
-            {!filtered.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: '#7A6880', padding: 30 }}>Ninguna clienta con estos filtros.</td></tr>}
-          </tbody>
-        </table>
-      </div>
+      {mobile ? (
+        <ul data-testid="crmCards" aria-label="Lista de clientas" style={{ listStyle: 'none', background: 'white', borderRadius: 14, overflow: 'hidden', boxShadow: '0 1px 6px rgba(0,0,0,.05)' }}>
+          {filtered.slice(0, 500).map(c => (
+            <li key={c.key} style={{ borderBottom: '1px solid #F1ECF3' }}>
+              <button type="button" data-testid="crmCard" onClick={() => setOpen(c.key)} style={{ width: '100%', minHeight: 64, display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', textAlign: 'left', fontFamily: 'inherit', color: '#1A1118' }}>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ display: 'block', fontWeight: 800, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name || 'Sin nombre'}{c.loversEstado === 'activo' ? ' ♡' : ''}</span>
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#7A6880' }}>{c.orders} pedido{c.orders === 1 ? '' : 's'} · última {fd(c.last)}{c.lang === 'en' ? ' · EN' : ''}</span>
+                  {(c.tags || []).length > 0 && <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 3 }}>{tagChips(c)}</span>}
+                </span>
+                <strong style={{ fontSize: 14, whiteSpace: 'nowrap' }}>{fmtUsd(c.total)}</strong>
+                <span aria-hidden="true" style={{ color: '#9A8AA3' }}>›</span>
+              </button>
+            </li>
+          ))}
+          {!filtered.length && <li style={{ padding: 30, textAlign: 'center', color: '#7A6880', fontSize: 13 }}>Ninguna clienta con estos filtros.</li>}
+        </ul>
+      ) : (
+        <div style={{ background: 'white', borderRadius: 12, overflowX: 'auto', boxShadow: '0 1px 6px rgba(0,0,0,.05)' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640 }} data-testid="crmTable">
+            <caption style={SR_ONLY}>Lista de clientas</caption>
+            <thead><tr><th scope="col" style={th}>Nombre</th><th scope="col" style={{ ...th, textAlign: 'right' }}>Total gastado</th><th scope="col" style={{ ...th, textAlign: 'right' }}>Pedidos</th><th scope="col" style={th}>Última compra</th><th scope="col" style={th}>Lovers</th><th scope="col" style={th}>Idioma</th></tr></thead>
+            <tbody>
+              {filtered.slice(0, 500).map(c => (
+                <tr key={c.key}>
+                  <td style={td}>
+                    <button type="button" data-testid="crmRowOpen" onClick={() => setOpen(c.key)} style={{ fontWeight: 700, color: '#5B3F8A', textAlign: 'left', fontFamily: 'inherit', fontSize: 13, padding: 0, textDecoration: 'underline', textUnderlineOffset: 2 }}>{c.name || 'Sin nombre'}</button>
+                    <div style={{ fontSize: 11, color: '#7A6880', wordBreak: 'break-all' }}>{[c.email, c.phone].filter(Boolean).join(' · ')}</div>
+                    {(c.tags || []).length > 0 && <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 3 }}>{tagChips(c)}</div>}
+                  </td>
+                  <td style={{ ...td, textAlign: 'right', fontWeight: 700 }}>{fmtUsd(c.total)}</td>
+                  <td style={{ ...td, textAlign: 'right' }}>{c.orders}</td>
+                  <td style={{ ...td, whiteSpace: 'nowrap' }}>{fd(c.last)}</td>
+                  <td style={td}>{c.loversEstado ? (c.loversEstado === 'activo' ? '♡ Activa' : LOVERS_ESTADO_LABEL[c.loversEstado] || c.loversEstado) : c.lovers ? '♡ Sí' : 'No'}</td>
+                  <td style={td}>{c.lang === 'en' ? 'EN' : 'ES'}</td>
+                </tr>
+              ))}
+              {!filtered.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: '#7A6880', padding: 30 }}>Ninguna clienta con estos filtros.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
       {filtered.length > 500 && <div style={{ fontSize: 12, color: '#7A6880', marginTop: 6 }}>Se muestran las primeras 500 (el CSV trae las {filtered.length}).</div>}
+      {openC && <CustomerProfile key={openC.key} c={openC} rec={openC.rec} orders={orders} token={token} mobile={mobile} onClose={() => setOpen(null)} onSaved={onSaved} onOpenOrder={o => { setOpen(null); onOpenOrder(o); }} />}
     </div>
   );
 }
@@ -12415,6 +12648,14 @@ function App() {
     else if (key === 'enroll') openEnroll();
     else if (key === 'board') { setOrdersView('board'); setLoversMissingOnly(false); go('orders'); }
   };
+  // Ficha de la clienta → el pedido: búsqueda por su número en la vista que le toca, con la tarjeta abierta.
+  const openOrderFromCrm = o => {
+    setOrdersView(o.archivado ? 'archived' : ['Entregado', 'Cancelado'].includes(o.estado || 'Nuevo') ? 'history' : 'active');
+    setLoteOnly(false); setLoversMissingOnly(false); setPagoPendOnly(false);
+    setHistSearch(String(o.numero || (o.cliente && (o.cliente.email || o.cliente.telefono)) || ''));
+    setOpenOrders(s => new Set([...s, o.id]));
+    go('orders');
+  };
   const refsPool = products.filter(p => p.available !== false && productImageUrl(p));
   const refsWith = refCounts ? refsPool.filter(p => refCounts[String(p.id)]).length : null;
   const pillBtn = { minHeight: 44, padding: '0 16px', background: 'white', color: '#5B3F8A', border: '1.5px solid #D9C9EE', borderRadius: 99, fontWeight: 700, fontSize: 13, whiteSpace: 'nowrap', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
@@ -12940,7 +13181,7 @@ function App() {
 
         {/* ── Ventas / Clientas (26 nov) ── */}
         {activeTab === 'ventas' && <SalesTab orders={liveOrders} products={products} costs={costs} showCosts={canSeeCosts(session)} loversSubs={loversSubs} />}
-        {activeTab === 'clientas' && <CustomersTab orders={liveOrders} />}
+        {activeTab === 'clientas' && <CustomersTab orders={liveOrders} token={session.token} loversSubs={loversSubs} onGo={go} onOpenOrder={openOrderFromCrm} />}
         {slipOrders && <PackingSlipView orders={slipOrders} products={products} onClose={() => setSlipOrders(null)} />}
 
         {/* ── Landing tab ── */}
