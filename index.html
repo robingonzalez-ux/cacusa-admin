@@ -10922,6 +10922,7 @@ const CRM_SEGMENTS = [
   ['nuevas', 'Nuevas este mes'],
   ['loversActivas', '♡ Lovers activas'],
   ['repeat', 'Recurrentes (2+ pedidos)'],
+  ['top', 'Top ' + CRM_TOP_N + ' por gasto'],
   ['inactive', 'Inactivas (+' + CRM_INACTIVE_DAYS + ' días)'],
 ];
 const CRM_SEG_HINT = {
@@ -11913,12 +11914,12 @@ function HomeTab({ name, attention, sales, onGo, mobile, productsCount, dataStat
         {card('lovers', { n: noData ? '—' : a.loversMissing, label: 'Cajas Lovers sin piezas', sub: noData ? offTxt : a.loversMissing ? 'Carga sus 2 joyas' : 'Todas completas', accent: '#9B5DE5', testid: 'homeLovers' })}
         {card('cobrar', { n: noData ? '—' : pc.count, label: 'Por cobrar', sub: noData ? offTxt : pc.count ? fmtUsd(pc.amount) + ' sin pago recibido' : 'Todo cobrado', accent: '#B45309', testid: 'homeCobrar' })}
         {card('out', { n: a.stockReady ? a.outIds.length : '—', label: 'Agotados', sub: 'Activos con stock 0', accent: '#DC2626', testid: 'homeOut' })}
-        {card('low', { n: a.stockReady ? a.lowIds.length : '—', label: 'Se están acabando', sub: 'Queda 1 y se vendió en 30 días', accent: '#D97706', testid: 'homeLow' })}
+        {!mobile && card('low', { n: a.stockReady ? a.lowIds.length : '—', label: 'Se están acabando', sub: 'Queda 1 y se vendió en 30 días', accent: '#D97706', testid: 'homeLow' })}
         {card('reponer', { n: reorder && reorder.ready ? reorder.reorder.length : '—', label: 'Reponer', sub: 'Menos de ' + REORDER_DAYS + ' días de stock o agotadas que se venden', accent: '#0F766E', testid: 'homeReorder' })}
-        {card('still', { n: reorder && reorder.ready ? reorder.still.length : '—', label: 'Sin movimiento', sub: 'Con stock y sin ventas en ' + STILL_DAYS + ' días', accent: '#64748B', testid: 'homeStill' })}
+        {!mobile && card('still', { n: reorder && reorder.ready ? reorder.still.length : '—', label: 'Sin movimiento', sub: 'Con stock y sin ventas en ' + STILL_DAYS + ' días', accent: '#64748B', testid: 'homeStill' })}
         {card('ventas', { n: noData ? '—' : fmtUsd(today.cur.revenue), label: 'Ventas de hoy', sub: noData ? offTxt : today.cur.count + ' pedido' + (today.cur.count === 1 ? '' : 's') + ' cobrado' + (today.cur.count === 1 ? '' : 's') + ' · vs. ayer: ' + d.txt, accent: '#A8862F', testid: 'homeSales' })}
       </div>
-      {reorder && reorder.ready && reorder.reorder.length > 0 && (
+      {!mobile && reorder && reorder.ready && reorder.reorder.length > 0 && (
         <section aria-labelledby="homeReorderTitle" data-testid="homeReorderList" style={{ background: 'white', borderRadius: 16, padding: '12px 14px', boxShadow: '0 1px 6px rgba(26,17,36,.06)', marginBottom: 16 }}>
           <h2 id="homeReorderTitle" style={{ fontSize: 14, fontWeight: 800, color: '#1A1118', marginBottom: 6 }}>Reponer</h2>
           <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column' }}>
@@ -12016,11 +12017,18 @@ function ReorderPointEditor({ info, waitingN, onSave }) {
 }
 // Fila compacta (vista de lista, ~68 px): miniatura, nombre, código, precio (con oferta), stock − / +,
 // punto de estado y "⋯". Tocar la fila abre Editar (en selección múltiple, la elige).
-function InsightLine({ insight }) {
+// compact (fila de la lista): "≈10 d" / "2 esperan" en la misma línea del código; el texto entero va
+// oculto para lectores de pantalla (y en el title).
+function InsightLine({ insight, compact }) {
   if (!insight) return null;
+  const short = t => t.replace(/^≈ (\d+) días? de stock$/, '≈$1 d').replace(/^(\d+) esperando aviso$/, '$1 esperan');
   return (
-    <span data-testid="productInsight" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-      {insight.map(x => <span key={x.t} data-wait={x.wait ? '1' : undefined} style={{ fontSize: 11, fontWeight: 700, color: x.wait ? '#7C2D12' : x.warn ? '#0F766E' : '#7A6880', background: x.wait ? '#FFEDD5' : x.warn ? '#CCFBF1' : 'transparent', borderRadius: 99, padding: x.warn || x.wait ? '1px 7px' : 0, whiteSpace: 'nowrap' }}>{x.t}</span>)}
+    <span data-testid="productInsight" style={{ display: 'flex', gap: compact ? 4 : 6, flexWrap: compact ? 'nowrap' : 'wrap', minWidth: 0 }}>
+      {insight.map(x => (
+        <span key={x.t} title={x.t} data-wait={x.wait ? '1' : undefined} style={{ fontSize: compact ? 10.5 : 11, fontWeight: 700, color: x.wait ? '#7C2D12' : x.warn ? '#0F766E' : '#7A6880', background: x.wait ? '#FFEDD5' : x.warn ? '#CCFBF1' : 'transparent', borderRadius: 99, padding: x.warn || x.wait ? '1px 6px' : 0, whiteSpace: 'nowrap' }}>
+          {compact ? <><span aria-hidden="true">{short(x.t)}</span><span style={SR_ONLY}>{x.t}</span></> : x.t}
+        </span>
+      ))}
     </span>
   );
 }
@@ -12053,9 +12061,9 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, so
             <SkuChip sku={p.sku} />
             {promo ? <span style={{ fontSize: 13, whiteSpace: 'nowrap' }}><b style={{ color: '#C0336E' }}>${p.promo.price}</b> <s style={{ color: '#8A7F90', fontSize: 11 }}>${p.price}</s></span>
               : <b style={{ fontSize: 13, color: '#A8862F', whiteSpace: 'nowrap' }}>${p.price}</b>}
+            <InsightLine insight={insight} compact />
             {refN > 0 && <span data-refs={refN} title={refN + ' foto' + (refN === 1 ? '' : 's') + ' real' + (refN === 1 ? '' : 'es') + ' aprendida' + (refN === 1 ? '' : 's') + ' por el identificador'} style={{ fontSize: 10, fontWeight: 800, color: '#15803D', background: '#DCFCE7', padding: '1px 6px', borderRadius: 99, whiteSpace: 'nowrap' }}>◇ {refN}<span style={SR_ONLY}> fotos reales</span></span>}
           </span>
-          <InsightLine insight={insight} />
         </span>
       </button>
       {sortMode ? (
@@ -13025,6 +13033,12 @@ function App() {
                 );
               })}
             </div>
+            {stockFilter === 'all' && reorderInfo.ready && (reorderInfo.reorder.length > 0 || reorderInfo.still.length > 0) && (
+              <div data-testid="stockQuick" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                {reorderInfo.reorder.length > 0 && <button type="button" data-testid="quickReorder" onClick={() => setStockFilter('reorder')} style={{ minHeight: 36, padding: '0 12px', borderRadius: 99, border: '1.5px solid #99F6E4', background: '#F0FDFA', color: '#0F766E', fontWeight: 700, fontSize: 12.5 }}>Reponer ({reorderInfo.reorder.length})</button>}
+                {reorderInfo.still.length > 0 && <button type="button" data-testid="quickStill" onClick={() => setStockFilter('still')} style={{ minHeight: 36, padding: '0 12px', borderRadius: 99, border: '1.5px solid #E2E8F0', background: 'white', color: '#475569', fontWeight: 700, fontSize: 12.5 }}>Sin movimiento en {STILL_DAYS} días ({reorderInfo.still.length})</button>}
+              </div>
+            )}
             {stockFilter !== 'all' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
                 <span data-testid="stockFilterChip" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: stockFilter === 'out' ? '#FEE2E2' : '#FEF3C7', color: stockFilter === 'out' ? '#B91C1C' : '#92400E', borderRadius: 99, padding: '0 4px 0 12px', fontSize: 13, fontWeight: 700, minHeight: 36 }}>
