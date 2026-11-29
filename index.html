@@ -10404,7 +10404,8 @@ function computeSales(orders, products, now = new Date(), rangeDays = 30) {
   const today = dayStart(now), yest = new Date(today); yest.setDate(yest.getDate() - 1);
   const wk = weekStart(now), pwk = new Date(wk); pwk.setDate(pwk.getDate() - 7);
   const mo = monthStart(now), pmo = new Date(mo); pmo.setMonth(pmo.getMonth() - 1);
-  const periods = { today: period(today, yest), week: period(wk, pwk), month: period(mo, pmo) };
+  const pyr = new Date(mo); pyr.setFullYear(pyr.getFullYear() - 1);
+  const periods = { today: period(today, yest), week: period(wk, pwk), month: period(mo, pmo), monthYoY: period(mo, pyr) };
   // Últimos 30 días, día por día
   const days = [];
   for (let i = 29; i >= 0; i--) { const d = new Date(today); d.setDate(d.getDate() - i); days.push({ key: localDayKey(d.getTime()), t: d.getTime(), revenue: 0, count: 0 }); }
@@ -10443,7 +10444,7 @@ function computeSales(orders, products, now = new Date(), rangeDays = 30) {
     topUnits: [...prods].sort((a, b) => b.units - a.units || b.revenue - a.revenue).slice(0, 10),
     topRevenue: [...prods].sort((a, b) => b.revenue - a.revenue || b.units - a.units).slice(0, 10),
     categories: [...catMap.values()].sort((a, b) => b.revenue - a.revenue),
-    channels, rangeCount: inRange.length,
+    channels, rangeCount: inRange.length, rangeStart, nowT,
   };
 }
 function deltaText(cur, prev, isMoney) {
@@ -10502,11 +10503,106 @@ function DailyBars({ days }) {
     </figure>
   );
 }
+// ── Wave 3: números que importan ──
+// El costo y el margen solo los ve Robin (el Worker además le niega /cost/list a otra cuenta).
+const COSTS_VIEWERS = ['robin.gonzalez'];
+function canSeeCosts(session) { return !!session && COSTS_VIEWERS.includes(session.username); }
+// Mismos montos que cobra el Worker de Lovers (LOVERS_PRICES_CENTS en lovers-webhook-worker.js:
+// mensual 1999, anual 21989). Si cambian allá, cambiar acá.
+const LOVERS_PRICE_USD = { mensual: 19.99, anual: 219.89 };
+function loversPeriodo(plan) { return /anual|annual/i.test(String(plan || '')) ? 'anual' : 'mensual'; }
+function loversMonthly(plan) { return loversPeriodo(plan) === 'anual' ? LOVERS_PRICE_USD.anual / 12 : LOVERS_PRICE_USD.mensual; }
+function ymOf(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+// MRR = activas × precio mensual equivalente (anual / 12). Nuevas = alta (fecha) este mes;
+// bajas = fecha_cancelacion este mes.
+function computeLovers(subs, now = new Date()) {
+  if (!subs || typeof subs !== 'object') return null;
+  const ym = ymOf(now);
+  let active = 0, mrr = 0, nuevas = 0, bajas = 0, mensual = 0, anual = 0;
+  for (const s of Object.values(subs)) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.estado_pago === 'activo') { active++; mrr += loversMonthly(s.plan); if (loversPeriodo(s.plan) === 'anual') anual++; else mensual++; }
+    if (String(s.fecha || '').slice(0, 7) === ym && s.estado_pago !== 'pendiente') nuevas++;
+    if (String(s.fecha_cancelacion || '').slice(0, 7) === ym) bajas++;
+  }
+  return { active, mrr: Math.round(mrr * 100) / 100, nuevas, bajas, mensual, anual };
+}
+// Proyección del mes = lo vendido en el mes ÷ días transcurridos (hoy incluido) × días del mes.
+function salesProjection(revenue, now = new Date()) {
+  const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  return Math.round((revenue / Math.max(1, now.getDate())) * days * 100) / 100;
+}
+// Margen bruto sobre las líneas del catálogo con costo cargado (en USD), pedidos cobrados del rango.
+function computeMargin(orders, products, costs, rangeStart, nowT) {
+  const known = new Set((products || []).map(p => String(p.id)));
+  let revAll = 0, revCov = 0, costCov = 0;
+  for (const o of orders || []) {
+    if (!orderIsSale(o) || orderChannel(o) === 'lovers' || pagoEstadoOf(o) !== 'recibido') continue;
+    const t = orderTime(o); if (!(t >= rangeStart && t <= nowT)) continue;
+    for (const l of o.productos || []) {
+      if (!l || l.isCombo) continue;
+      const rev = linePrice(l) * lineQty(l);
+      revAll += rev;
+      const c = l.id != null && known.has(String(l.id)) && costs ? costs[String(l.id)] : null;
+      if (c && Number.isFinite(c.cost) && (c.currency || 'USD') === 'USD') { revCov += rev; costCov += c.cost * lineQty(l); }
+    }
+  }
+  if (!revCov) return { coverage: 0, revAll };
+  return { coverage: revAll ? revCov / revAll : 0, revAll, revCov, costCov, profit: revCov - costCov, pct: (revCov - costCov) / revCov };
+}
+// Recompra: clientas con 2+ pedidos de la tienda / clientas con al menos 1; tiempo entre pedidos =
+// mediana de los días entre compras seguidas de la misma clienta.
+function computeRepeat(customers) {
+  const buyers = customers.filter(c => c.shopOrders >= 1);
+  const rep = buyers.filter(c => c.shopOrders >= 2);
+  const gaps = [];
+  for (const c of rep) { const t = c.times.slice().sort((a, b) => a - b); for (let i = 1; i < t.length; i++) gaps.push((t[i] - t[i - 1]) / 86400000); }
+  const med = median(gaps);
+  return { buyers: buyers.length, repeat: rep.length, rate: buyers.length ? rep.length / buyers.length : 0, gapDays: med == null ? null : Math.round(med) };
+}
+// Por forma de pago (pedidos cobrados del rango, sin cajas de Lovers).
+function computeByPayment(orders, rangeStart, nowT) {
+  const m = new Map();
+  for (const o of orders || []) {
+    if (!orderIsSale(o) || orderChannel(o) === 'lovers' || pagoEstadoOf(o) !== 'recibido') continue;
+    const t = orderTime(o); if (!(t >= rangeStart && t <= nowT)) continue;
+    const k = String(o.pago || 'Sin dato');
+    const e = m.get(k) || { pago: k, count: 0, revenue: 0 }; e.count++; e.revenue += orderNet(o); m.set(k, e);
+  }
+  return [...m.values()].sort((a, b) => b.revenue - a.revenue);
+}
+function BarRows({ rows, testid }) {
+  const max = Math.max(0, ...rows.map(r => r.value));
+  if (!rows.length) return <div style={{ fontSize: 12, color: '#7A6880' }}>Sin ventas en este rango.</div>;
+  return (
+    <div data-testid={testid}>
+      {rows.map(r => (
+        <div key={r.key} data-row={r.key} style={{ marginBottom: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13 }}><span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{r.label}</span><span style={{ whiteSpace: 'nowrap' }}><strong>{r.valueText}</strong>{r.sub ? ' · ' + r.sub : ''}</span></div>
+          <div aria-hidden="true" style={{ height: 6, background: '#F3EFF5', borderRadius: 99, marginTop: 3 }}><div style={{ height: 6, width: (max ? (r.value / max) * 100 : 0) + '%', background: '#E8508A', borderRadius: 99 }} /></div>
+        </div>
+      ))}
+    </div>
+  );
+}
+const pctTxt = x => Math.round(x * 100) + ' %';
 const MGMT_CARD = { background: 'white', borderRadius: 14, padding: 16, boxShadow: '0 1px 6px rgba(0,0,0,.06)', minWidth: 0 };
 const MGMT_H = { fontWeight: 800, fontSize: 14, color: '#1A1118', marginBottom: 10 };
-function SalesTab({ orders, products }) {
+function SalesTab({ orders, products, costs = {}, showCosts = false, loversSubs = null }) {
   const [range, setRange] = useState(30);
   const s = React.useMemo(() => computeSales(orders, products, new Date(), range), [orders, products, range]);
+  const x = React.useMemo(() => {
+    const now = new Date();
+    const hasCosts = showCosts && costs && Object.keys(costs).length > 0;
+    return {
+      margin: hasCosts ? computeMargin(orders, products, costs, s.rangeStart, s.nowT) : null,
+      repeat: computeRepeat(buildCustomers(orders).list),
+      byPay: computeByPayment(orders, s.rangeStart, s.nowT),
+      lovers: computeLovers(loversSubs, now),
+      projection: salesProjection(s.periods.month.cur.revenue, now),
+    };
+  }, [orders, products, costs, showCosts, loversSubs, s]);
+  const rangeLabel = { 7: 'últimos 7 días', 30: 'últimos 30 días', 90: 'últimos 90 días', 365: 'últimos 12 meses', 0: 'todo el historial' }[range];
   const kpi = (title, p) => (
     <div style={MGMT_CARD} data-testid={'salesKpi'}>
       <div style={{ fontSize: 12, fontWeight: 800, color: '#7A6880', letterSpacing: '.05em', marginBottom: 8 }}>{title}</div>
@@ -10566,6 +10662,39 @@ function SalesTab({ orders, products }) {
         {kpi('HOY · vs. ayer', s.periods.today)}
         {kpi('ESTA SEMANA · vs. semana pasada', s.periods.week)}
         {kpi('ESTE MES · vs. mes pasado', s.periods.month)}
+        {kpi('ESTE MES · vs. hace un año', s.periods.monthYoY)}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(230px,1fr))', gap: 12, marginBottom: 14 }}>
+        <div style={MGMT_CARD} data-testid="salesProjection">
+          <div style={MGMT_H}>Proyección del mes</div>
+          <div style={{ fontSize: 22, fontWeight: 800, color: '#1A1118' }}>{fmtUsd(x.projection)}</div>
+          <div style={{ fontSize: 12, color: '#7A6880', marginTop: 4, lineHeight: 1.45 }}>Si sigue el ritmo de este mes: {fmtUsd(s.periods.month.cur.revenue)} en {new Date().getDate()} día{new Date().getDate() === 1 ? '' : 's'}.</div>
+        </div>
+        <div style={MGMT_CARD} data-testid="salesRepeat">
+          <div style={MGMT_H}>Clientas que vuelven</div>
+          <div style={{ fontSize: 22, fontWeight: 800, color: '#1A1118' }}>{x.repeat.buyers ? pctTxt(x.repeat.rate) : '—'}</div>
+          <div style={{ fontSize: 12, color: '#7A6880', marginTop: 4, lineHeight: 1.45 }}>
+            {x.repeat.repeat} de {x.repeat.buyers} clientas compraron 2 veces o más (por correo o teléfono, todo el historial).
+            {x.repeat.gapDays != null ? ' Entre una compra y la siguiente pasan ' + x.repeat.gapDays + ' días (mediana).' : ''}
+          </div>
+        </div>
+        {x.lovers && (
+          <div style={MGMT_CARD} data-testid="salesLovers">
+            <div style={MGMT_H}>Cacusa Lovers</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: '#1A1118' }}><span data-testid="loversMrr">{fmtUsd(x.lovers.mrr)}</span><span style={{ fontSize: 12, fontWeight: 700, color: '#7A6880' }}> al mes (MRR)</span></div>
+            <div style={{ fontSize: 12, color: '#5B4A63', marginTop: 4, lineHeight: 1.5 }}>
+              <span data-testid="loversActive">{x.lovers.active}</span> activas ({x.lovers.mensual} mensual · {x.lovers.anual} anual) · este mes: <span data-testid="loversNew">+{x.lovers.nuevas}</span> nuevas, <span data-testid="loversChurn">−{x.lovers.bajas}</span> bajas
+            </div>
+            <div style={{ fontSize: 11, color: '#7A6880', marginTop: 4 }}>Plan anual contado como su precio ÷ 12. Mismos montos que cobra la factura de Square.</div>
+          </div>
+        )}
+        {x.margin && x.margin.coverage > 0 && (
+          <div style={MGMT_CARD} data-testid="salesMargin">
+            <div style={MGMT_H}>Margen bruto · {rangeLabel}</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: '#1A1118' }}>{pctTxt(x.margin.pct)} <span style={{ fontSize: 13, fontWeight: 700, color: '#5B4A63' }}>({fmtUsd(x.margin.profit)})</span></div>
+            <div data-testid="salesMarginCoverage" style={{ fontSize: 12, color: '#7A6880', marginTop: 4, lineHeight: 1.45 }}>Margen calculado sobre {pctTxt(x.margin.coverage)} de las ventas con costo. Precio de cada pieza menos su costo privado; sin envío ni descuentos. Solo lo ves tú.</div>
+          </div>
+        )}
       </div>
       <div style={{ ...MGMT_CARD, marginBottom: 14 }}>
         <div style={MGMT_H}>Ingresos por día (últimos 30 días)</div>
@@ -10608,6 +10737,11 @@ function SalesTab({ orders, products }) {
           </table>
           <div style={{ fontSize: 11, color: '#7A6880', marginTop: 6 }}>* Cajas enviadas; el cobro de la suscripción no está en el pedido.</div>
         </div>
+        <div style={MGMT_CARD}>
+          <div style={MGMT_H}>Por forma de pago</div>
+          <BarRows testid="salesByPay" rows={x.byPay.map(e => ({ key: e.pago, label: e.pago, value: e.revenue, valueText: fmtUsd(e.revenue), sub: e.count + ' ped.' }))} />
+          <div style={{ fontSize: 11, color: '#7A6880', marginTop: 6 }}>Pedidos cobrados del rango elegido, neto (sin envío ni impuesto).</div>
+        </div>
       </div>
     </div>
   );
@@ -10633,11 +10767,13 @@ function buildCustomers(orders) {
     }
     if (telOk && (!phoneIdx.has(tel) || phoneIdx.get(tel).startsWith('t:'))) phoneIdx.set(tel, key);
     let c = map.get(key);
-    if (!c) { c = { key, name: '', email: '', phone: '', total: 0, orders: 0, last: NaN, lovers: false, lang: 'es' }; map.set(key, c); }
+    if (!c) { c = { key, name: '', email: '', phone: '', total: 0, orders: 0, last: NaN, first: NaN, lovers: false, lang: 'es', shopOrders: 0, times: [], orderIds: [] }; map.set(key, c); }
     c.orders++;
-    if (isLoversBox(o)) c.lovers = true; else c.total += orderTotal(o);
+    c.orderIds.push(o.id);
     const t = orderTime(o);
+    if (isLoversBox(o)) c.lovers = true; else { c.total += orderTotal(o); c.shopOrders++; if (Number.isFinite(t)) c.times.push(t); }
     if (Number.isFinite(t) && !(t < c.last)) c.last = t;
+    if (Number.isFinite(t) && !(t >= c.first)) c.first = t;
     // El pedido más nuevo manda (nombre, idioma, contacto); los vacíos no pisan lo anterior.
     const n = orderFullName(cl); if (n) c.name = n;
     if (email) c.email = email;
@@ -11577,6 +11713,7 @@ function App() {
   const setProdView = v => { setViewPref(x => ({ ...x, [isMobile ? 'm' : 'd']: v })); lsSet(viewKey, v); };
   React.useEffect(() => { if (session && activeTab === 'orders') prewarmRecognition(products); }, [activeTab, products.length]); // precarga del identificador
   const [loversCount, setLoversCount] = useState(0);
+  const [loversSubs, setLoversSubs]   = useState(null); // wave 3: fichas de /admin/lovers (Ventas y Clientas)
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [ordersView, setOrdersView]         = useState('active');
   // Wave 2: tarjetas de pedido compactas — cuáles están abiertas (sobrevive a que cambien de grupo).
@@ -11707,7 +11844,7 @@ function App() {
       (async () => {
         try {
           const r = await fetch(`${LOVERS_WEBHOOK_URL}/admin/lovers`, { headers: { 'X-Admin-Key': session.token } });
-          if (r.ok) { const d = await r.json(); setLoversCount(d && d.subscribers ? Object.keys(d.subscribers).length : 0); }
+          if (r.ok) { const d = await r.json(); setLoversCount(d && d.subscribers ? Object.keys(d.subscribers).length : 0); setLoversSubs(d && d.subscribers && typeof d.subscribers === 'object' ? d.subscribers : {}); }
         } catch (_) {}
       })();
     }
@@ -12766,7 +12903,7 @@ function App() {
         })()}
 
         {/* ── Ventas / Clientas (26 nov) ── */}
-        {activeTab === 'ventas' && <SalesTab orders={liveOrders} products={products} />}
+        {activeTab === 'ventas' && <SalesTab orders={liveOrders} products={products} costs={costs} showCosts={canSeeCosts(session)} loversSubs={loversSubs} />}
         {activeTab === 'clientas' && <CustomersTab orders={liveOrders} />}
         {slipOrders && <PackingSlipView orders={slipOrders} products={products} onClose={() => setSlipOrders(null)} />}
 
