@@ -1598,6 +1598,18 @@ async function exifCaptureTime(file) {
   return null;
 }
 
+// cardPrice(): precio con tarjeta = base × 1.04 redondeado al DÓLAR ENTERO, mitad hacia arriba
+// (22.88 → 23, 20.80 → 21, 29.12 → 29, 130.00 → 130). Se calcula en centavos enteros porque en
+// coma flotante 18.75 × 1.04 (= 19.50 justo, el borde) y 21.5 × 1.04 (= 22.360000000000003)
+// son trampas. Zelle/transferencia paga el precio base; una promo activa nunca lleva recargo.
+// Decisión de Robin (30 nov). MISMA copia en la tienda (ui_kits/store/app.js, ES y EN) y en los
+// 2 Workers (cacusa-square, cacusa-admin): si se cambia una, se cambian todas.
+function cardPrice(base) {
+  const cents = Math.round(Number(base) * 100);
+  if (!Number.isFinite(cents) || cents <= 0) return 0;
+  return Math.floor((cents * 104 + 5000) / 10000);
+}
+
 // ── Precio sugerido desde el costo ──
 const MARGIN_DEFAULT = 3;
 // Estilo del catálogo: si la mayoría de los precios termina en .99 → x.99; si no, dólares enteros.
@@ -3142,9 +3154,9 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, color: '#555', fontWeight: 500, marginBottom: 12 }}>
             <input type="checkbox" checked={!!form.surcharge} onChange={e => set('surcharge', e.target.checked)}
               style={{ width: 16, height: 16, cursor: 'pointer', accentColor: '#E85D8A' }} />
-            💳 Recargo del 4% al pagar con tarjeta (Square)
+            💳 Recargo del 4% al pagar con tarjeta (Square), redondeado al dólar
             {form.surcharge && form.price
-              ? <span style={{ marginLeft: 'auto', fontSize: 11, color: '#E85D8A', fontWeight: 700, whiteSpace: 'nowrap' }}>→ ${(Number(form.price) * 1.04).toFixed(2)} con recargo</span>
+              ? <span data-testid="pmCardPrice" style={{ marginLeft: 'auto', fontSize: 11, color: '#E85D8A', fontWeight: 700, whiteSpace: 'nowrap' }}>→ ${cardPrice(form.price).toFixed(2)} con tarjeta</span>
               : null}
           </label>
           <div style={{ fontSize: 12, color: '#7A6880', fontWeight: 600, marginBottom: 8 }}>Disponible en:</div>
@@ -10333,7 +10345,7 @@ function MercadoTab({ products, token }) {
           ← Volver
         </button>
         <div style={{ fontWeight: 800, fontSize: 16, color: '#1A1118' }}>
-          {isSurcharge ? '💳 Recargo del 4%' : '🌍 Mercados'}
+          {isSurcharge ? '💳 Recargo del 4% (redondeado al dólar)' : '🌍 Mercados'}
         </div>
       </div>
 
@@ -10371,7 +10383,7 @@ function MercadoTab({ products, token }) {
             <div style={{ borderTop: '1px solid #f5f3f5', padding: '8px 10px 10px' }}>
               {grouped(cat).map(p => {
                 const has = !!surcharges[p.id];
-                const adj = (Math.round(p.price * 1.04 * 100) / 100).toFixed(2);
+                const adj = cardPrice(p.price).toFixed(2); // 30 nov: redondeado al dólar (cardPrice)
                 const m   = markets[p.id] || 'both';
                 const mBorder = m === 'ec' ? '#27AE60' : m === 'us' ? '#2980B9' : '#ddd';
                 const mColor  = m === 'ec' ? '#1a7a44' : m === 'us' ? '#1a5c8a' : '#888';
@@ -10831,6 +10843,93 @@ function SalesTab({ orders, products, costs = {}, showCosts = false, loversSubs 
           <div style={{ fontSize: 11, color: '#7A6880', marginTop: 6 }}>Pedidos cobrados del rango elegido, neto (sin envío ni impuesto).</div>
         </div>
       </div>
+      <TaxByRegion orders={orders} />
+    </div>
+  );
+}
+
+// ── Impuesto cobrado por mes y por estado/país (30 nov) ──
+// Para el contador: suma order.impuesto de los pedidos cobrados (mismo filtro que Ventas: sin
+// Cancelados, archivados, reembolsados ni cajas de Lovers; solo pago recibido), por mes (hora de
+// este dispositivo) y por estado de EE.UU. o país. "Venta gravable" = lo cobrado sin impuesto
+// (productos + envío − descuentos; la tarjeta de regalo usada se suma, como en Ventas). Incluye
+// también lo vendido donde no se cobró impuesto (sirve para decidir en qué estados cobrar).
+const TAX_US_VALUES = ['USA', 'US', 'ESTADOS UNIDOS', 'UNITED STATES', 'EEUU', 'EE.UU.', 'EE UU', 'EE. UU.'];
+function orderTaxRegion(o) {
+  const cl = (o && o.cliente) || {};
+  const pais = (String(cl.pais || '').trim() || ((String(cl.ciudad || '').match(/,\s*([^,]+)$/) || [])[1] || '')).trim().toUpperCase();
+  const st = String(cl.estado || '').trim().toUpperCase();
+  if (TAX_US_VALUES.includes(pais) || (!pais && st)) return { key: 'US-' + (st || '?'), label: 'EE.UU. · ' + (st || 'sin estado'), country: 'US', state: st };
+  if (pais === 'EC' || pais === 'ECUADOR') return { key: 'EC', label: 'Ecuador', country: 'EC', state: '' };
+  return { key: 'X-' + (pais || '?'), label: pais || 'Sin país', country: pais, state: '' };
+}
+function monthKeyOf(t) { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+function computeTaxByRegion(orders) {
+  const m = new Map();
+  for (const o of orders || []) {
+    if (!orderIsSale(o) || orderChannel(o) === 'lovers' || pagoEstadoOf(o) !== 'recibido' || !orderHasBreakdown(o)) continue;
+    const t = orderTime(o); if (!Number.isFinite(t)) continue;
+    const r = orderTaxRegion(o), month = monthKeyOf(t), k = month + '|' + r.key;
+    const tax = orderTax(o);
+    const base = Math.max(0, orderTotal(o) + num0(o.giftcard && o.giftcard.applied) - tax);
+    const e = m.get(k) || { month, ...r, count: 0, base: 0, tax: 0 };
+    e.count++; e.base += base; e.tax += tax; m.set(k, e);
+  }
+  return [...m.values()].map(e => ({ ...e, base: Math.round(e.base * 100) / 100, tax: Math.round(e.tax * 100) / 100 }))
+    .sort((a, b) => (b.month.localeCompare(a.month)) || (b.tax - a.tax) || (b.base - a.base) || a.label.localeCompare(b.label));
+}
+function taxRegionCsv(rows) {
+  const head = ['mes', 'region', 'pais', 'estado', 'pedidos', 'venta_gravable_usd', 'impuesto_usd'];
+  const body = rows.map(r => [r.month, r.label, r.country, r.state, r.count, r.base.toFixed(2), r.tax.toFixed(2)]);
+  return '﻿' + [head, ...body].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+function TaxByRegion({ orders }) {
+  const all = React.useMemo(() => computeTaxByRegion(orders), [orders]);
+  const months = React.useMemo(() => [...new Set(all.map(r => r.month))].sort().reverse(), [all]);
+  const [month, setMonth] = useState('');
+  const sel = month && months.includes(month) ? month : (months[0] || '');
+  const rows = all.filter(r => r.month === sel);
+  const tot = rows.reduce((a, r) => ({ count: a.count + r.count, base: a.base + r.base, tax: a.tax + r.tax }), { count: 0, base: 0, tax: 0 });
+  const download = (list, name) => {
+    const url = URL.createObjectURL(new Blob([taxRegionCsv(list)], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const btn = { minHeight: 36, padding: '0 12px', borderRadius: 99, border: '1.5px solid #D9C9EE', background: 'white', color: '#5B3F8A', fontWeight: 700, fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' };
+  return (
+    <div style={{ ...MGMT_CARD, marginTop: 12 }} data-testid="salesTaxRegion">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+        <div style={MGMT_H}>Impuesto cobrado por estado/país</div>
+        {months.length > 0 && (
+          <span style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <label htmlFor="taxMonth" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0,0,0,0)' }}>Mes</label>
+            <select id="taxMonth" value={sel} onChange={e => setMonth(e.target.value)} style={{ padding: '7px 10px', border: '1.5px solid #E5DDEA', borderRadius: 8, fontSize: 13, background: 'white' }}>
+              {months.map(mo => <option key={mo} value={mo}>{mo}</option>)}
+            </select>
+            <button type="button" data-testid="taxCsvMonth" style={btn} onClick={() => download(rows, 'impuesto-' + sel + '.csv')}>⬇ CSV del mes</button>
+            <button type="button" data-testid="taxCsvAll" style={btn} onClick={() => download(all, 'impuesto-todos-los-meses.csv')}>⬇ CSV de todos los meses</button>
+          </span>
+        )}
+      </div>
+      {!rows.length ? <div style={{ fontSize: 12, color: '#7A6880' }}>Sin pedidos cobrados con desglose todavía.</div> : (
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', fontSize: 13, borderCollapse: 'collapse' }}>
+            <thead><tr style={{ color: '#7A6880', fontSize: 11 }}>
+              <th scope="col" style={{ textAlign: 'left', paddingBottom: 4 }}>Estado / país</th>
+              <th scope="col" style={{ textAlign: 'right' }}>Pedidos</th>
+              <th scope="col" style={{ textAlign: 'right' }}>Venta gravable</th>
+              <th scope="col" style={{ textAlign: 'right' }}>Impuesto</th>
+            </tr></thead>
+            <tbody>
+              {rows.map(r => (
+                <tr key={r.key} data-testid={'taxRow-' + r.key}><td style={{ padding: '4px 0' }}>{r.label}</td><td style={{ textAlign: 'right' }}>{r.count}</td><td style={{ textAlign: 'right' }}>{fmtUsd(r.base)}</td><td style={{ textAlign: 'right' }}>{fmtUsd(r.tax)}</td></tr>
+              ))}
+              <tr style={{ fontWeight: 800, borderTop: '1px solid #F1ECF3' }}><td style={{ padding: '4px 0' }}>Total</td><td style={{ textAlign: 'right' }}>{tot.count}</td><td style={{ textAlign: 'right' }}>{fmtUsd(tot.base)}</td><td style={{ textAlign: 'right' }} data-testid="taxTotal">{fmtUsd(tot.tax)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div style={{ fontSize: 11, color: '#7A6880', marginTop: 6, lineHeight: 1.45 }}>Pedidos cobrados (sin Cancelados, archivados, reembolsados ni cajas de Lovers), por mes y con la hora de este dispositivo. Venta gravable = lo cobrado sin el impuesto (productos + envío − descuentos). El CSV no trae datos de clientas.</div>
     </div>
   );
 }
@@ -11502,6 +11601,8 @@ function bulkRound(x, mode) {
 }
 function money2(x) { return Math.round(x * 100) / 100; }
 function promoIsActive(p, now = new Date()) { return !!(p && p.promo && p.promo.price && !(p.promo.endsAt && new Date(p.promo.endsAt) < now)); }
+// 30 nov: con `prm.surcharges` (los recargos del panel) la vista previa del precio muestra también
+// el precio con tarjeta (cardPrice) de los productos con recargo — lo que verá la clienta.
 function computeBulk(action, prm, products, stock) {
   const today = localDayKey(Date.now());
   let globalErr = '';
@@ -11527,6 +11628,10 @@ function computeBulk(action, prm, products, stock) {
       const raw = prm.kind === 'pct' ? price * (1 + a / 100) : price + a;
       const np = money2(bulkRound(raw, prm.round));
       row.after = fmtUsd(np);
+      if (prm.surcharges && prm.surcharges[p.id] && !promoIsActive(p)) {
+        row.before += ' (tarjeta ' + fmtUsd(cardPrice(price)) + ')';
+        row.after += ' (tarjeta ' + fmtUsd(cardPrice(np)) + ')';
+      }
       if (!(np > 0)) { row.skip = 'Quedaría en $0 o menos'; return row; }
       if (promoIsActive(p) && np <= Number(p.promo.price)) { row.skip = 'Quedaría ≤ su oferta activa (' + fmtUsd(p.promo.price) + ')'; return row; }
       if (np === price) { row.skip = 'Sin cambio'; return row; }
@@ -11576,12 +11681,12 @@ function computeBulk(action, prm, products, stock) {
   });
   return { rows, globalErr, changes: rows.filter(r => r.patch) };
 }
-function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onClose, giftIds = [] }) {
+function BulkEditModal({ products, categories, stock, onApply, onSaveStock, onClose, giftIds = [], surcharges = {} }) {
   const [action, setAction] = useState('price');
   const [prm, setPrm] = useState({ kind: 'pct', amount: '', round: 'none', label: 'Oferta', endsAt: '', category: '', available: 'active', qty: '', mkey: 'talla', mval: '' });
   const [progress, setProgress] = useState(null); // stock: { done, total, failed: [] , finished }
   const set = (k, v) => setPrm(x => ({ ...x, [k]: v }));
-  const res = computeBulk(action, { ...prm, giftIds }, products, stock);
+  const res = computeBulk(action, { ...prm, giftIds, surcharges }, products, stock);
   const lbl = { display: 'block', fontSize: 11, fontWeight: 700, color: '#5B4A63', marginBottom: 4 };
   const inp = { padding: '8px 10px', border: '1.5px solid #E5DDEA', borderRadius: 8, fontSize: 13, outline: 'none', width: '100%', fontFamily: 'inherit', background: 'white' };
   const pill = on => ({ fontSize: 12, fontWeight: 700, padding: '6px 11px', borderRadius: 99, cursor: 'pointer', border: on ? '1.5px solid #9B5DE5' : '1.5px solid #E5DDEA', background: on ? '#F1EAFB' : 'white', color: on ? '#5B3F8A' : '#5B4A63' });
@@ -13089,7 +13194,7 @@ function App() {
               );
             })()}
             {bulkMsg && <div role="status" aria-live="polite" data-testid="bulkMsg" style={{ fontSize: 13, fontWeight: 600, color: '#065F46', background: '#D1FAE5', borderRadius: 10, padding: '8px 12px', marginBottom: 12 }}>{bulkMsg}</div>}
-            {showBulk && <BulkEditModal products={products.filter(p => bulkSel.includes(String(p.id)))} categories={categories} stock={stock} giftIds={giftIds}
+            {showBulk && <BulkEditModal products={products.filter(p => bulkSel.includes(String(p.id)))} categories={categories} stock={stock} giftIds={giftIds} surcharges={fbSurcharges}
               onApply={applyBulk} onSaveStock={saveStock} onClose={() => setShowBulk(false)} />}
             {recoMsg && <div role="status" aria-live="polite" data-testid="recoMsg" style={{ fontSize: 12, color: recoMsg.startsWith('✓') ? '#15803D' : '#7A6880', margin: '0 2px 10px' }}>{recoMsg}</div>}
 
