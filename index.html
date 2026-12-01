@@ -11863,6 +11863,7 @@ function NavIcon({ name, size = 22 }) {
   if (name === 'tools') return <svg {...p}><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>;
   if (name === 'list') return <svg {...p}><path d="M9 6h12M9 12h12M9 18h12" /><rect x="3" y="4.5" width="3" height="3" rx=".6" /><rect x="3" y="10.5" width="3" height="3" rx=".6" /><rect x="3" y="16.5" width="3" height="3" rx=".6" /></svg>;
   if (name === 'grid') return <svg {...p}><rect x="3" y="3" width="7.5" height="7.5" rx="1.5" /><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" /><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" /><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" /></svg>;
+  if (name === 'bell') return <svg {...p}><path d="M6 17V11a6 6 0 0 1 12 0v6l1.5 2h-15z" /><path d="M10 21h4" /></svg>;
   if (name === 'plus') return <svg {...p} strokeWidth={2.4}><path d="M12 5v14M5 12h14" /></svg>;
   if (name === 'search') return <svg {...p}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>;
   return null;
@@ -12187,6 +12188,283 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, so
   );
 }
 
+// ── Centro de avisos (campana de la cabecera) + bandeja central de reseñas ─────────────────────
+// Distinto de "Avisos de pedidos" (NtfyModal: configuración del push). Esto es una lista dentro del
+// panel, armada con datos que ya se cargan (pedidos, stock, esperas, Lovers) + UNA llamada nueva
+// (/reviews/pending: las reseñas sin aprobar de todos los productos). Dos tipos de aviso:
+//  · "state": requiere acción y se cuenta por su estado real (reseña sin aprobar, pago por cobrar,
+//    caja de Lovers sin joyas) — desaparece solo cuando se atiende, no por haberlo visto.
+//  · "seen": informativo (pedido nuevo ya pagado, agotadas, esperando aviso, suscriptora nueva) —
+//    se cuenta hasta que se abre; el "último visto" vive en localStorage por usuario.
+const NOTIF_POLL_MS = 75000, NOTIF_BACKOFF_MAX_MS = 600000, NOTIF_REV_MAX = 100;
+const NOTIF_NEW_ORDER_DAYS = 14, NOTIF_LOVERS_DAYS = 14, NOTIF_KEEP_MS = 90 * 86400000;
+
+function normPendingReview(r) {
+  return {
+    productId: String(r.productId), key: String(r.key),
+    name: String(r.name || '').slice(0, 60) || 'Anónima', rating: Math.min(5, Math.max(1, Math.round(Number(r.rating) || 5))),
+    comment: String(r.comment || '').slice(0, 600), date: /^\d{4}-\d{2}-\d{2}$/.test(String(r.date || '')) ? r.date : '',
+  };
+}
+// /reviews/pending (Worker nuevo). Con un Worker viejo (404) cae a /reviews/list sin productId, que
+// ya devolvía todo el árbol en una sola llamada, y filtra las pendientes aquí.
+async function fetchPendingReviews(token) {
+  try {
+    const r = await apiCall('reviews/pending', { token });
+    const list = (Array.isArray(r.reviews) ? r.reviews : []).filter(x => x && x.productId != null && x.key != null).map(normPendingReview);
+    return { items: list, total: Number.isFinite(r.total) ? r.total : list.length, truncated: !!r.truncated };
+  } catch (e) {
+    if (!(e && e.status === 404)) throw e;
+    const r = await apiCall('reviews/list', { token });
+    const all = [];
+    for (const [pid, revs] of Object.entries((r && r.byProduct) || {})) for (const v of Array.isArray(revs) ? revs : []) if (v && v.approved === false) all.push(normPendingReview({ ...v, productId: pid }));
+    all.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.key < a.key ? -1 : b.key > a.key ? 1 : 0));
+    return { items: all.slice(0, NOTIF_REV_MAX), total: all.length, truncated: all.length > NOTIF_REV_MAX };
+  }
+}
+// Sondeo: al montar, al volver a la pestaña (si pasaron >30 s) y cada ~75 s mientras esté visible.
+// Si falla, espera el doble (hasta 10 min) — nunca ráfagas. 401/503 no se reintentan rápido.
+function usePendingReviews(token) {
+  const [st, setSt] = useState({ items: [], total: 0, truncated: false, status: 'idle' });
+  const ctl = useRef({ timer: null, busy: false, last: 0, fails: 0, dead: false, after: null });
+  const load = React.useCallback(async () => {
+    const c = ctl.current;
+    if (!token || c.busy || c.dead) return;
+    c.busy = true;
+    try {
+      const d = await fetchPendingReviews(token);
+      c.fails = 0; c.last = Date.now();
+      setSt({ ...d, status: 'ok' });
+    } catch (e) {
+      c.fails++; c.last = Date.now();
+      setSt(s => ({ ...s, status: e && e.status === 503 ? 'unavailable' : 'error' }));
+    }
+    c.busy = false;
+    if (c.after) c.after(); // el siguiente turno se agenda con el resultado de ESTA llamada (backoff real)
+  }, [token]);
+  useEffect(() => {
+    if (!token) return;
+    const c = ctl.current; c.dead = false; c.fails = 0; c.last = 0;
+    const visible = () => { try { return document.visibilityState !== 'hidden'; } catch (_) { return true; } };
+    const schedule = () => {
+      clearTimeout(c.timer);
+      const wait = Math.min(NOTIF_BACKOFF_MAX_MS, NOTIF_POLL_MS * Math.pow(2, Math.min(c.fails, 4))) * (0.9 + Math.random() * 0.2);
+      c.timer = setTimeout(() => { if (c.dead) return; if (visible()) load(); else schedule(); }, wait);
+    };
+    c.after = () => { if (!c.dead) schedule(); };
+    const onVis = () => { if (visible() && Date.now() - c.last > 30000 && c.fails < 3) load(); };
+    load();
+    document.addEventListener('visibilitychange', onVis);
+    return () => { c.dead = true; c.after = null; clearTimeout(c.timer); document.removeEventListener('visibilitychange', onVis); };
+  }, [token, load]);
+  const removeLocal = (pid, key) => setSt(s => {
+    const items = s.items.filter(x => !(x.productId === pid && x.key === key));
+    return { ...s, items, total: Math.max(0, s.total - (items.length < s.items.length ? 1 : 0)) };
+  });
+  return { ...st, reload: load, removeLocal };
+}
+
+// Último visto por usuario (robin / tita) — solo comodidad: con localStorage bloqueado todo sigue
+// funcionando (los avisos "seen" quedan como no leídos hasta que se recargue).
+function useNotifSeen(user) {
+  const key = 'cacusa-admin-notif-' + (user || 'x');
+  const read = () => {
+    try { const j = JSON.parse(lsGet(key) || '{}') || {}; return { seen: j.seen && typeof j.seen === 'object' ? j.seen : {}, first: j.first && typeof j.first === 'object' ? j.first : {} }; }
+    catch (_) { return { seen: {}, first: {} }; }
+  };
+  const [seen, setSeen] = useState(() => read().seen);
+  const firstRef = useRef(null), dirtyFirst = useRef(false);
+  if (firstRef.current === null) firstRef.current = read().first;
+  const persist = (s) => {
+    const cut = Date.now() - NOTIF_KEEP_MS, prune = m => Object.fromEntries(Object.entries(m).filter(([, t]) => Number(t) > cut));
+    lsSet(key, JSON.stringify({ seen: prune(s), first: prune(firstRef.current) }));
+  };
+  const firstOf = id => { if (!firstRef.current[id]) { firstRef.current[id] = Date.now(); dirtyFirst.current = true; } return firstRef.current[id]; };
+  useEffect(() => { if (dirtyFirst.current) { dirtyFirst.current = false; persist(seen); } });
+  const markRead = ids => setSeen(prev => {
+    const n = { ...prev }; let ch = false;
+    for (const id of ids) if (!n[id]) { n[id] = Date.now(); ch = true; }
+    if (!ch) return prev;
+    persist(n); return n;
+  });
+  return { seen, markRead, firstOf };
+}
+
+function notifHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
+function notifAgo(ts, now, dayOnly) {
+  if (!Number.isFinite(ts)) return '';
+  const d = Math.max(0, now - ts), m = Math.floor(d / 60000), h = Math.floor(m / 60), dd = Math.floor(h / 24);
+  if (dayOnly) { const today = new Date(now), t = new Date(ts); const diff = Math.round((Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) - Date.UTC(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000); return diff <= 0 ? 'hoy' : diff === 1 ? 'ayer' : 'hace ' + diff + ' d'; }
+  if (m < 1) return 'ahora';
+  if (m < 60) return 'hace ' + m + ' min';
+  if (h < 24) return 'hace ' + h + ' h';
+  return dd === 1 ? 'ayer' : 'hace ' + dd + ' d';
+}
+const NOTIF_GLYPH = { review: '✦', cobrar: '◈', order: '▤', lovers_box: '♡', lovers_new: '♡', out: '◇', low: '◇', wait: '✧' };
+
+// Arma la lista (más reciente primero). Todo sale de datos ya cargados; nada de llamadas aquí.
+function buildNotifItems({ reviews, orders, products, stock, waiting, loversSubs, now, firstOf }) {
+  const items = [];
+  const pname = pid => { const p = (products || []).find(x => String(x.id) === String(pid)); return p ? p.name : 'Producto'; };
+  const personName = c => [c && c.nombre, c && c.apellido].filter(Boolean).join(' ') || 'Clienta';
+  for (const r of (reviews || []).slice(0, 12)) {
+    const t = r.date ? Math.min(now, Date.parse(r.date + 'T23:59:59')) : now;
+    const exc = r.comment.length > 90 ? r.comment.slice(0, 90).trim() + '…' : r.comment;
+    items.push({ id: 'rev:' + r.productId + ':' + r.key, kind: 'state', type: 'review', ts: t, dayOnly: true, title: 'Reseña por aprobar',
+      detail: r.name + ' · ' + r.rating + '/5 · ' + pname(r.productId) + ' — “' + exc + '”', act: { t: 'review', pid: r.productId, key: r.key } });
+  }
+  const live = (orders || []).filter(o => o && !o.archivado && (o.estado || 'Nuevo') !== 'Cancelado');
+  const cobrar = [];
+  for (const o of live) {
+    const num = o.numero ? '#' + o.numero + ' · ' : '', t = orderTime(o), nm = personName(o.cliente);
+    if (isLoversBox(o)) {
+      if (PREP_STATES.includes(o.estado || 'Nuevo') && loversMissingPieces(o) > 0)
+        items.push({ id: 'lbox:' + o.id, kind: 'state', type: 'lovers_box', ts: Number.isFinite(t) ? t : now, title: 'Caja de Lovers por armar', detail: num + nm + ' · faltan ' + loversMissingPieces(o) + ' joya' + (loversMissingPieces(o) === 1 ? '' : 's'), act: { t: 'order', o } });
+      continue;
+    }
+    if (pagoEstadoOf(o) === 'pendiente') { cobrar.push({ o, t, num, nm }); continue; }
+    if ((o.estado || 'Nuevo') === 'Nuevo' && Number.isFinite(t) && now - t <= NOTIF_NEW_ORDER_DAYS * 86400000)
+      items.push({ id: 'ord:' + o.id, kind: 'seen', type: 'order', ts: t, title: 'Pedido nuevo', detail: num + nm + ' · $' + num0(o.total).toFixed(2) + (o.pago ? ' · ' + o.pago : ''), act: { t: 'order', o } });
+  }
+  cobrar.sort((a, b) => (b.t || 0) - (a.t || 0));
+  for (const x of cobrar.slice(0, 8)) items.push({ id: 'cob:' + x.o.id, kind: 'state', type: 'cobrar', ts: Number.isFinite(x.t) ? x.t : now, title: 'Pago por confirmar', detail: x.num + x.nm + ' · $' + num0(x.o.total).toFixed(2) + (x.o.pago ? ' · ' + x.o.pago : ''), act: { t: 'order', o: x.o } });
+  if (cobrar.length > 8) items.push({ id: 'cobmas:' + cobrar.length, kind: 'state', type: 'cobrar', ts: cobrar[8].t || now, title: (cobrar.length - 8) + ' pago' + (cobrar.length - 8 === 1 ? '' : 's') + ' más por confirmar', detail: 'Abre Pedidos filtrado por “Por cobrar”', act: { t: 'cobrar' } });
+  if (stock) {
+    const since = now - LOW_SOLD_DAYS * 86400000, sold = new Set();
+    for (const o of live) { if (!orderIsSale(o) || !(orderTime(o) >= since)) continue; for (const l of o.productos || []) if (l && l.id != null && !l.isCombo) sold.add(String(l.id)); }
+    const act = (products || []).filter(p => p.available !== false && sold.has(String(p.id)));
+    const out = act.filter(p => stockOf(stock, p.id) <= 0), low = act.filter(p => stockOf(stock, p.id) === 1);
+    const names = l => l.slice(0, 2).map(p => p.name).join(', ') + (l.length > 2 ? ' y ' + (l.length - 2) + ' más' : '');
+    if (out.length) { const id = 'out:' + notifHash(out.map(p => p.id).sort().join(',')); items.push({ id, kind: 'seen', type: 'out', ts: firstOf(id), title: out.length + ' pieza' + (out.length === 1 ? ' agotada' : 's agotadas') + ' que se vendían', detail: names(out), act: { t: 'stock', key: 'out' } }); }
+    if (low.length) { const id = 'low:' + notifHash(low.map(p => p.id).sort().join(',')); items.push({ id, kind: 'seen', type: 'low', ts: firstOf(id), title: low.length + ' pieza' + (low.length === 1 ? '' : 's') + ' con stock bajo (queda 1)', detail: names(low), act: { t: 'stock', key: 'low' } }); }
+  }
+  const w = Object.entries(waiting || {}).filter(([id, n]) => n > 0 && (products || []).some(p => String(p.id) === String(id)));
+  if (w.length) {
+    const total = w.reduce((s, [, n]) => s + n, 0), top = w.sort((a, b) => b[1] - a[1])[0], id = 'wait:' + notifHash(w.map(([i, n]) => i + '=' + n).sort().join(','));
+    items.push({ id, kind: 'seen', type: 'wait', ts: firstOf(id), title: total + (total === 1 ? ' clienta espera' : ' clientas esperan') + ' aviso de reposición', detail: pname(top[0]) + (w.length > 1 ? ' y ' + (w.length - 1) + ' pieza' + (w.length === 2 ? '' : 's') + ' más' : ''), act: { t: 'stock', key: 'out' } });
+  }
+  if (loversSubs && typeof loversSubs === 'object') {
+    const subs = Object.entries(loversSubs).filter(([, s]) => s && s.estado_pago === 'activo' && Number.isFinite(Date.parse(s.fecha)) && now - Date.parse(s.fecha) <= NOTIF_LOVERS_DAYS * 86400000)
+      .sort((a, b) => Date.parse(b[1].fecha) - Date.parse(a[1].fecha)).slice(0, 5);
+    for (const [k, s] of subs) items.push({ id: 'lsub:' + k, kind: 'seen', type: 'lovers_new', ts: Date.parse(s.fecha), dayOnly: !/T/.test(String(s.fecha)), title: 'Nueva suscriptora de Cacusa Lovers', detail: personName(s) + (s.plan ? ' · plan ' + s.plan : ''), act: { t: 'tab', tab: 'lovers' } });
+  }
+  items.sort((a, b) => b.ts - a.ts);
+  return items;
+}
+
+function NotifPanel({ items, isUnread, now, reviewTotal, revStatus, onClose, onPick, onMarkAll, onInbox, mobile }) {
+  const unreadSeen = items.filter(i => i.kind === 'seen' && isUnread(i)).length;
+  const nState = items.filter(i => i.kind === 'state').length;
+  return (
+    <Modal onClose={onClose} labelledBy="notifTitle"
+      overlayStyle={mobile ? { alignItems: 'flex-start', padding: '8px 8px 0', zIndex: 1100 } : { alignItems: 'flex-start', justifyContent: 'flex-end', padding: '62px 20px 0', background: 'rgba(26,17,36,.22)', zIndex: 1100 }}
+      boxStyle={{ maxWidth: mobile ? 'none' : 430, padding: 0, borderRadius: 16, display: 'flex', flexDirection: 'column', overflow: 'hidden', ...(mobile ? { height: 'calc(100vh - 16px)' } : { maxHeight: 'calc(100vh - 86px)' }) }}>
+      <div data-testid="notifPanel" style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 10px 8px 18px', borderBottom: '1px solid #F0EAF2' }}>
+          <h2 id="notifTitle" style={{ fontSize: 17, fontWeight: 800, color: '#1A1118', flex: 1 }}>Avisos</h2>
+          <button type="button" onClick={onMarkAll} disabled={!unreadSeen} data-testid="notifMarkAll"
+            style={{ minHeight: 44, padding: '0 12px', borderRadius: 10, background: 'none', border: 'none', color: unreadSeen ? '#C0336E' : '#A89BAE', fontWeight: 700, fontSize: 13, fontFamily: 'inherit', cursor: unreadSeen ? 'pointer' : 'default' }}>Marcar todo como leído</button>
+          <button type="button" onClick={onClose} aria-label="Cerrar avisos" style={{ width: 44, height: 44, borderRadius: '50%', background: '#F3EFF5', color: '#5B4A63', fontSize: 16, flexShrink: 0, border: 'none', cursor: 'pointer' }}>✕</button>
+        </div>
+        {reviewTotal > 0 && (
+          <button type="button" onClick={onInbox} data-testid="notifInboxBtn"
+            style={{ margin: '10px 14px 0', minHeight: 44, borderRadius: 12, background: '#FCE7F0', color: '#9D174D', fontWeight: 800, fontSize: 13.5, fontFamily: 'inherit', border: 'none', cursor: 'pointer', padding: '0 14px', textAlign: 'left' }}>
+            ✦ Ver todas las reseñas por aprobar ({reviewTotal})
+          </button>
+        )}
+        <div style={{ padding: '8px 18px 4px', fontSize: 12, color: '#7A6880' }}>
+          {nState > 0 ? nState + ' por atender (se quitan solos cuando los resuelves)' : 'Nada por atender'}{unreadSeen > 0 ? ' · ' + unreadSeen + ' sin leer' : ''}
+        </div>
+        {revStatus === 'error' && <div role="status" style={{ margin: '0 14px 6px', padding: '8px 12px', borderRadius: 10, background: '#FEF3C7', color: '#92400E', fontSize: 12.5 }}>No pude revisar las reseñas ahora; reintento en un momento.</div>}
+        {revStatus === 'unavailable' && <div role="status" style={{ margin: '0 14px 6px', padding: '8px 12px', borderRadius: 10, background: '#FEF3C7', color: '#92400E', fontSize: 12.5 }}>Las reseñas no están disponibles todavía (falta FB_DB_SECRET en el Worker).</div>}
+        <ul style={{ listStyle: 'none', margin: 0, padding: '4px 10px 14px', overflowY: 'auto', flex: 1, minHeight: 0 }}>
+          {items.length === 0 && <li style={{ padding: '36px 12px', textAlign: 'center', color: '#7A6880', fontSize: 14 }}>✓ Todo al día. No hay nada pendiente.</li>}
+          {items.map(i => {
+            const un = isUnread(i);
+            return (
+              <li key={i.id}>
+                <button type="button" onClick={() => onPick(i)} data-testid={'notif-' + i.type}
+                  style={{ display: 'flex', alignItems: 'flex-start', gap: 12, width: '100%', minHeight: 56, padding: '10px 8px', borderRadius: 12, background: un ? '#FFF7FA' : 'transparent', border: 'none', textAlign: 'left', fontFamily: 'inherit', cursor: 'pointer', color: '#1A1118' }}>
+                  <span aria-hidden="true" style={{ width: 36, height: 36, borderRadius: '50%', background: i.kind === 'state' ? '#FCE7F0' : '#F3EFF5', color: i.kind === 'state' ? '#C0336E' : '#6B5877', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 17, flexShrink: 0 }}>{NOTIF_GLYPH[i.type] || '◇'}</span>
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+                      <span style={{ fontWeight: un ? 800 : 700, fontSize: 14, flex: 1, minWidth: 0 }}>{i.title}</span>
+                      <span style={{ fontSize: 11.5, color: '#7A6880', flexShrink: 0 }}>{notifAgo(i.ts, now, i.dayOnly)}</span>
+                    </span>
+                    <span style={{ fontSize: 12.5, color: '#5B4A63', marginTop: 2, overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{i.detail}</span>
+                    {i.kind === 'state' && <span style={{ display: 'inline-block', marginTop: 4, fontSize: 10.5, fontWeight: 800, letterSpacing: '.05em', textTransform: 'uppercase', color: '#C0336E' }}>Por atender</span>}
+                  </span>
+                  {un && i.kind === 'seen' && <span aria-label="Sin leer" role="img" style={{ width: 8, height: 8, borderRadius: '50%', background: '#E8508A', marginTop: 6, flexShrink: 0 }} />}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </Modal>
+  );
+}
+
+// Bandeja central: todas las reseñas sin aprobar, de todos los productos, con Aprobar / Eliminar.
+// El texto de la reseña es contenido público sin moderar: SIEMPRE como texto de React.
+function ReviewInbox({ token, products, inbox, focus, onClose, mobile }) {
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const focusRef = useRef(null);
+  const pname = pid => { const p = (products || []).find(x => String(x.id) === String(pid)); return p ? p.name : 'Producto ' + pid; };
+  useEffect(() => { try { if (focusRef.current) focusRef.current.scrollIntoView({ block: 'center' }); } catch (_) {} }, [focus && focus.key, inbox.items.length ? 1 : 0]);
+  const act = async (r, action) => {
+    if (action === 'delete' && !window.confirm('¿Eliminar esta reseña? No se puede deshacer.')) return;
+    const id = r.productId + ':' + r.key; setBusy(id); setMsg('');
+    try {
+      await apiCall('reviews/moderate', { token, productId: r.productId, reviewId: r.key, action });
+      inbox.removeLocal(r.productId, r.key);
+      setMsg(action === 'approve' ? 'Reseña aprobada: ya se ve en la tienda.' : 'Reseña eliminada.');
+      inbox.reload();
+    } catch (e) { setMsg('No se pudo ' + (action === 'approve' ? 'aprobar' : 'eliminar') + ' la reseña' + (e && e.message ? ' (' + e.message + ')' : '') + '.'); }
+    setBusy('');
+  };
+  const stars = n => '★'.repeat(n) + '☆'.repeat(5 - n);
+  return (
+    <Modal onClose={onClose} labelledBy="revInboxTitle"
+      overlayStyle={mobile ? { alignItems: 'flex-end', padding: 0, zIndex: 1100 } : { zIndex: 1100 }}
+      boxStyle={{ maxWidth: 560, padding: 0, borderRadius: mobile ? '20px 20px 0 0' : 20, display: 'flex', flexDirection: 'column', overflow: 'hidden', maxHeight: mobile ? '92vh' : '84vh' }}>
+      <div data-testid="reviewInbox" style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 10px 8px 18px', borderBottom: '1px solid #F0EAF2' }}>
+          <h2 id="revInboxTitle" style={{ fontSize: 17, fontWeight: 800, color: '#1A1118', flex: 1 }}>Reseñas por aprobar{inbox.total > 0 ? ' (' + inbox.total + ')' : ''}</h2>
+          <button type="button" onClick={onClose} aria-label="Cerrar" style={{ width: 44, height: 44, borderRadius: '50%', background: '#F3EFF5', color: '#5B4A63', fontSize: 16, border: 'none', cursor: 'pointer' }}>✕</button>
+        </div>
+        <div role="status" aria-live="polite" style={{ padding: msg ? '8px 18px 0' : 0, fontSize: 13, color: '#5B3F8A', fontWeight: 600 }}>{msg}</div>
+        <div style={{ overflowY: 'auto', padding: '8px 14px 16px', flex: 1, minHeight: 0 }}>
+          {inbox.status === 'error' && inbox.items.length === 0 && <p style={{ color: '#92400E', fontSize: 13 }}>No se pudieron cargar las reseñas. Vuelve a intentarlo en un momento.</p>}
+          {inbox.status !== 'error' && inbox.items.length === 0 && <p style={{ textAlign: 'center', color: '#7A6880', padding: '28px 0' }}>✓ No hay reseñas por aprobar.</p>}
+          {inbox.truncated && <p style={{ fontSize: 12, color: '#7A6880' }}>Se muestran las {inbox.items.length} más recientes de {inbox.total}. Al resolver estas aparecerán las demás.</p>}
+          {inbox.items.map(r => {
+            const isFocus = focus && focus.pid === r.productId && focus.key === r.key, id = r.productId + ':' + r.key;
+            return (
+              <div key={id} ref={isFocus ? focusRef : null} data-testid="reviewRow" style={{ border: '1px solid ' + (isFocus ? '#E8508A' : '#EDE8EA'), background: isFocus ? '#FFF7FA' : 'white', borderRadius: 14, padding: 12, marginBottom: 10 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 800, fontSize: 14, color: '#1A1118' }}>{r.name}</span>
+                  <span role="img" aria-label={r.rating + ' de 5 estrellas'} style={{ color: '#C9A84C', letterSpacing: 1 }}>{stars(r.rating)}</span>
+                  <span style={{ fontSize: 12, color: '#7A6880', marginLeft: 'auto' }}>{r.date ? notifAgo(Date.parse(r.date + 'T12:00:00'), Date.now(), true) : ''}</span>
+                </div>
+                <div style={{ fontSize: 12, color: '#7A6880', marginTop: 2 }}>{pname(r.productId)}</div>
+                <p style={{ margin: '8px 0 10px', fontSize: 14, color: '#2D2233', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{r.comment}</p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" onClick={() => act(r, 'approve')} disabled={!!busy} data-testid="reviewApprove"
+                    style={{ flex: 1, minHeight: 44, borderRadius: 12, border: 'none', background: 'linear-gradient(135deg,#C0336E,#9B5DE5)', color: 'white', fontWeight: 800, fontSize: 14, fontFamily: 'inherit', cursor: busy ? 'default' : 'pointer', opacity: busy === id ? .6 : 1 }}>{busy === id ? 'Un momento…' : 'Aprobar'}</button>
+                  <button type="button" onClick={() => act(r, 'delete')} disabled={!!busy} data-testid="reviewDelete"
+                    style={{ flex: 1, minHeight: 44, borderRadius: 12, border: '1.5px solid #FCA5A5', background: 'white', color: '#B91C1C', fontWeight: 800, fontSize: 14, fontFamily: 'inherit', cursor: busy ? 'default' : 'pointer' }}>Eliminar</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function App() {
   const [session, setSession]         = useState(() => {
     try { const s = sessionStorage.getItem('cacusa_session'); return s ? JSON.parse(s) : null; }
@@ -12286,6 +12564,20 @@ function App() {
   const [prePub, setPrePub]                 = useState(null);  // avisos de "Antes de publicar"
   const latestRef = React.useRef({ products: [], skuSeq: {} });
   const refCounts = useRefCounts(session && session.token);
+  // Centro de avisos (campana): reseñas pendientes (sondeo con backoff), último visto por usuario, paneles.
+  const revInbox = usePendingReviews(session && session.token);
+  const notifSeen = useNotifSeen(session && session.username);
+  const [showNotif, setShowNotif]       = useState(false);
+  const [showRevInbox, setShowRevInbox] = useState(false);
+  const [revFocus, setRevFocus]         = useState(null);
+  const [notifNow, setNotifNow]         = useState(() => Date.now());
+  // Stock/esperas también se refrescan cada ~90 s mientras la pestaña está visible (los pedidos ya
+  // se refrescan cada 30 s en loadData). Sin ráfagas: un solo temporizador.
+  useEffect(() => {
+    if (!session) return;
+    const iv = setInterval(() => { try { if (document.visibilityState !== 'hidden') { loadStock(); setNotifNow(Date.now()); } } catch (_) {} }, 90000);
+    return () => clearInterval(iv);
+  }, [session]);
   const [tiktokExportBusy, setTiktokExportBusy] = useState(false);
   const [tiktokExportMsg, setTiktokExportMsg]   = useState('');
   const [tiktokMeta, setTiktokMeta]             = useState(null);
@@ -12957,6 +13249,27 @@ function App() {
     setOpenOrders(s => new Set([...s, o.id]));
     go('orders');
   };
+  // ── Centro de avisos ──
+  const notifItems = buildNotifItems({ reviews: revInbox.items, orders, products, stock, waiting, loversSubs, now: notifNow, firstOf: notifSeen.firstOf });
+  const notifIsUnread = i => i.kind === 'state' || !notifSeen.seen[i.id];
+  const notifCount = notifItems.filter(notifIsUnread).length + Math.max(0, revInbox.total - Math.min(12, revInbox.items.length));
+  const notifBadgeTxt = notifCount > 99 ? '99+' : String(notifCount);
+  const openNotif = () => {
+    setShowMenu(false); setNotifNow(Date.now()); setShowNotif(true);
+    revInbox.reload(); loadStock(); loadData(true);
+  };
+  const openReviewInbox = focus => { setShowNotif(false); setRevFocus(focus || null); revInbox.reload(); setShowRevInbox(true); };
+  const pickNotif = i => {
+    if (i.kind === 'seen') notifSeen.markRead([i.id]);
+    const a = i.act || {};
+    setShowNotif(false);
+    if (a.t === 'review') openReviewInbox({ pid: a.pid, key: a.key });
+    else if (a.t === 'order') openOrderFromCrm(a.o);
+    else if (a.t === 'stock') homeGo(a.key);
+    else if (a.t === 'cobrar') homeGo('cobrar');
+    else if (a.t === 'tab') go(a.tab);
+  };
+  const markAllNotif = () => notifSeen.markRead(notifItems.filter(i => i.kind === 'seen').map(i => i.id));
   const refsPool = products.filter(p => p.available !== false && productImageUrl(p));
   const refsWith = refCounts ? refsPool.filter(p => refCounts[String(p.id)]).length : null;
   const pillBtn = { minHeight: 44, padding: '0 16px', background: 'white', color: '#5B3F8A', border: '1.5px solid #D9C9EE', borderRadius: 99, fontWeight: 700, fontSize: 13, whiteSpace: 'nowrap', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
@@ -12997,6 +13310,13 @@ function App() {
         <div style={{ color: 'rgba(255,255,255,.45)', fontSize: 12 }}>{isMobile ? (NAV_LABEL[activeTab] || '') : '/admin'}</div>
         <div style={{ flex: 1 }} />
         {!isMobile && <a href={STORE_URL} target="_blank" rel="noopener" style={{ color: 'rgba(255,255,255,.65)', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4, padding: '8px 10px' }}>Ver tienda ↗</a>}
+        <button type="button" onClick={e => { e.stopPropagation(); openNotif(); }} data-testid="notifBell"
+          aria-label={notifCount > 0 ? 'Avisos, ' + notifCount + ' sin atender' : 'Avisos, nada pendiente'} aria-haspopup="dialog" aria-expanded={showNotif}
+          style={{ position: 'relative', width: 44, height: 44, borderRadius: '50%', background: 'rgba(255,255,255,.1)', color: 'rgba(255,255,255,.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', border: 'none', cursor: 'pointer', flexShrink: 0 }}>
+          <NavIcon name="bell" size={20} />
+          {notifCount > 0 && <span aria-hidden="true" data-testid="notifBadge" style={{ position: 'absolute', top: 2, right: 0, background: '#E8508A', color: 'white', borderRadius: 99, fontSize: 11, lineHeight: '16px', minWidth: 18, padding: '0 5px', fontWeight: 800, textAlign: 'center', boxShadow: '0 0 0 2px #2D1B2E' }}>{notifBadgeTxt}</span>}
+        </button>
+        <span role="status" aria-live="polite" style={SR_ONLY}>{notifCount > 0 ? notifCount + ' aviso' + (notifCount === 1 ? '' : 's') + ' sin atender' : ''}</span>
         <button onClick={e => { e.stopPropagation(); setShowMenu(s => !s); }} aria-label="Menú de la cuenta" aria-expanded={showMenu}
           style={{ width: 40, height: 40, borderRadius: '50%', background: 'rgba(255,255,255,.1)', color: 'rgba(255,255,255,.75)', fontSize: 16, display: 'flex', alignItems: 'center', justifyContent: 'center', border: 'none' }}>
           {USERS[session.username].avatar}
@@ -13572,6 +13892,9 @@ function App() {
           </Modal>
         )}
         {showNtfyModal && <NtfyModal token={session.token} onClose={() => setShowNtfyModal(false)} />}
+        {showNotif && <NotifPanel items={notifItems} isUnread={notifIsUnread} now={notifNow} reviewTotal={revInbox.total} revStatus={revInbox.status} mobile={isMobile}
+          onClose={() => setShowNotif(false)} onPick={pickNotif} onMarkAll={markAllNotif} onInbox={() => openReviewInbox(null)} />}
+        {showRevInbox && <ReviewInbox token={session.token} products={products} inbox={revInbox} focus={revFocus} mobile={isMobile} onClose={() => setShowRevInbox(false)} />}
         {showOrderModal && <NewOrderModal open={showOrderModal} products={products} stock={stock} onClose={() => setShowOrderModal(false)} onSave={async o => {
           // Wave 2: se espera la respuesta para mostrar en el modal lo que rechace el Worker (id fuera del
           // catálogo, correo inválido…). El pedido que vuelve trae los totales y el stock ya descontado.
