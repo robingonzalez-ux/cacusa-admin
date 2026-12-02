@@ -101,6 +101,18 @@ async function _fbSignIn() {
 function _fbUrl(base) { return _fbIdToken ? `${base}?auth=${_fbIdToken}` : base; }
 // Valores por defecto (se sobreescriben con lo guardado en products.json → config)
 const DEFAULT_CATEGORIES = ['Cadenas', 'Aretes', 'Anillos', 'Hombres', 'Pulseras'];
+// 2 dic: categorías extra. `category` es la PRINCIPAL (URL, migas, SKU, JSON-LD); `extraCategories` (opcional,
+// máx. 3) son las otras categorías donde el producto también se lista en la tienda.
+const MAX_EXTRA_CATS = 3;
+const extraCatsOf = p => (p && Array.isArray(p.extraCategories) ? p.extraCategories.filter(c => c && c !== p.category) : []);
+const inCat = (p, c) => !!p && !!c && (p.category === c || extraCatsOf(p).includes(c));
+// Lista limpia (sin la principal, sin repetidas, solo categorías que existen, máx. 3) o undefined si queda vacía
+// (así el campo no se guarda y el catálogo no se ensucia).
+function cleanExtraCats(list, main, cats) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach(c => { if (typeof c === 'string' && c && c !== main && !out.includes(c) && (!cats || cats.includes(c))) out.push(c); });
+  return out.length ? out.slice(0, MAX_EXTRA_CATS) : undefined;
+}
 const DEFAULT_MATERIALS  = ['Plata 925', 'Baño de oro 18k', 'Acero inoxidable', 'Gold filled'];
 const DEFAULT_SHIPPING   = {
   freeThreshold: 90, cost: 10,
@@ -1381,6 +1393,7 @@ function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canU
         <div style={{ fontSize: 14, fontWeight: 700, color: '#1a1a1a', lineHeight: 1.3, flex: 1 }}>{p.name}</div>
         {p.personalized && <div style={{ fontSize: 10, color: '#9B5DE5', fontWeight: 600 }}>✦ Personalizable</div>}
         {p.noShipping === true && <div data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10, color: '#5B4A63', fontWeight: 600 }}>◇ Sin envío</div>}
+        {extraCatsOf(p).length > 0 && <div data-testid="badgeExtraCats" style={{ fontSize: 10, color: '#5B4A63', fontWeight: 600 }}>◇ También en {extraCatsOf(p).join(', ')}</div>}
         <ReviewsBadge c={revC} />
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontWeight: 800, color: '#C9A84C', fontSize: 15 }}>${p.price}</span>
@@ -2635,7 +2648,8 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
   const set = (k, v) => {
     touched.current.add(k);
     setSugTags(t => { if (!t[k]) return t; const n = { ...t }; delete n[k]; return n; });
-    setForm(f => ({ ...f, [k]: v }));
+    // Si la nueva principal estaba en "También aparece en", sale de las extras.
+    setForm(f => k === 'category' ? { ...f, category: v, extraCategories: cleanExtraCats(f.extraCategories, v) } : { ...f, [k]: v });
   };
   const SugTag = ({ k }) => sugTags[k] ? <span data-testid={'sug-' + k} style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: '#7C3AED', background: '#F1EAFB', borderRadius: 99, padding: '1px 7px', textTransform: 'none', letterSpacing: 0 }}>{sugTags[k] === 'ia' ? 'sugerido (IA)' : 'sugerido'}</span> : null;
   // ✦ Sugerir datos desde la foto (v2.5): 1) parte gratis local (piezas parecidas → categoría,
@@ -2830,6 +2844,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       tag: form.tag || null,
       available: form.available !== false,
       noShipping: form.noShipping === true ? true : undefined, // solo se guarda si está marcada
+      extraCategories: cleanExtraCats(form.extraCategories, form.category, cats), // solo si hay alguna
       surcharge: !!form.surcharge,
       market,
       promo,
@@ -3058,6 +3073,32 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
               {(cats.includes(form.category) ? cats : [form.category, ...cats]).map(c => <option key={c}>{c}</option>)}
             </select>
           </div>
+          {(() => {
+            // 2 dic: "También aparece en" — categorías extra (máx. 3). La ficha, el enlace y el código siguen en la principal.
+            const others = cats.filter(c => c !== form.category);
+            if (!others.length) return null;
+            const extra = cleanExtraCats(form.extraCategories, form.category, cats) || [];
+            const full = extra.length >= MAX_EXTRA_CATS;
+            const toggle = (c, on) => set('extraCategories', cleanExtraCats(on ? [...extra, c] : extra.filter(x => x !== c), form.category, cats));
+            return (
+              <fieldset data-testid="pmExtraCats" style={{ gridColumn: 'span 2', border: 'none', margin: 0, padding: 0, minWidth: 0 }}>
+                <legend style={{ ...lbl, padding: 0 }}>También aparece en:</legend>
+                <div id="pmExtraCatsHint" style={{ fontSize: 12, color: '#5B4A63', lineHeight: 1.4, marginBottom: 6 }}>El producto se ve en estas categorías además de la principal. Su página y su enlace siguen en la principal.</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {others.map(c => {
+                    const on = extra.includes(c), blocked = !on && full;
+                    return (
+                      <label key={c} style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center', gap: 8, padding: '0 14px', borderRadius: 12, background: on ? '#FCE8F3' : '#FAF7FB', fontSize: 14, fontWeight: 700, color: '#1A1118', cursor: blocked ? 'not-allowed' : 'pointer', opacity: blocked ? .55 : 1 }}>
+                        <input type="checkbox" data-testid={'pmExtra-' + c} checked={on} disabled={blocked} onChange={e => toggle(c, e.target.checked)} aria-describedby="pmExtraCatsHint" style={{ width: 20, height: 20, accentColor: '#E8508A', flexShrink: 0 }} />
+                        {c}
+                      </label>
+                    );
+                  })}
+                </div>
+                {full && <div role="status" aria-live="polite" data-testid="pmExtraMax" style={{ fontSize: 12, color: '#92400E', marginTop: 6 }}>Máximo {MAX_EXTRA_CATS} categorías extra. Quita una para elegir otra.</div>}
+              </fieldset>
+            );
+          })()}
           <div>
             <label htmlFor="pmMaterial" style={lbl}>Material<SugTag k="material" /></label>
             <select id="pmMaterial" value={form.material || mats[0]} onChange={e => set('material', e.target.value)} style={inp}>
@@ -7442,7 +7483,7 @@ function NewOrderModal({ open, onClose, onSave, products = [], stock }) {
 }
 
 // ── Editable list (categorías / materiales) ─────────────────────────────────
-function ListEditor({ title, hint, items, onChange, onRename, usageCount, emptyOk }) {
+function ListEditor({ title, hint, items, onChange, onRename, onRemove, usageCount, emptyOk }) {
   const [draft, setDraft] = useState('');
   const [editIdx, setEditIdx] = useState(-1);
   const [editVal, setEditVal] = useState('');
@@ -7459,7 +7500,7 @@ function ListEditor({ title, hint, items, onChange, onRename, usageCount, emptyO
     const used = usageCount ? usageCount(item) : 0;
     if (used > 0) { setErr('"' + item + '" se usa en ' + used + ' producto(s). Cámbialos primero.'); return; }
     if (!emptyOk && items.length <= 1) { setErr('Debe quedar al menos uno.'); return; }
-    onChange(items.filter((_, i) => i !== idx)); setErr('');
+    onChange(items.filter((_, i) => i !== idx)); if (onRemove) onRemove(item); setErr('');
   };
   const startEdit = idx => { setEditIdx(idx); setEditVal(items[idx]); setErr(''); };
   const commitEdit = () => {
@@ -9853,7 +9894,14 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
   const setUspsPkg = (k, v) => { setShipping(s => ({ ...s, uspsDefaultPackage: { ...(s.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage), [k]: v === '' ? '' : Number(v) } })); setDirty(true); };
   const markDirty = fn => (...a) => { fn(...a); setDirty(true); };
   const renameCategory = (oldName, newName) => {
-    setProducts(prev => prev.map(p => p.category === oldName ? { ...p, category: newName } : p));
+    setProducts(prev => prev.map(p => {
+      const q = p.category === oldName ? { ...p, category: newName } : p;
+      return extraCatsOf(q).includes(oldName) ? { ...q, extraCategories: cleanExtraCats(extraCatsOf(q).map(c => c === oldName ? newName : c), q.category) } : q;
+    }));
+  };
+  // Borrar una categoría (solo se permite si ningún producto la tiene como principal): se quita también de las extras.
+  const removeCategory = name => {
+    setProducts(prev => prev.map(p => extraCatsOf(p).includes(name) ? { ...p, extraCategories: cleanExtraCats(extraCatsOf(p).filter(c => c !== name), p.category) } : p));
   };
   const setText = (k, v) => { setTexts(t => ({ ...t, [k]: v })); setDirty(true); };
   const camp = { ...DEFAULT_CAMPAIGN, ...(campaign || {}) };
@@ -9870,6 +9918,7 @@ function SettingsTab({ categories, setCategories, materials, setMaterials, shipp
         items={categories}
         onChange={markDirty(setCategories)}
         onRename={renameCategory}
+        onRemove={removeCategory}
         usageCount={c => products.filter(p => p.category === c).length}
       />
       <ListEditor
@@ -11701,6 +11750,7 @@ function computeBulk(action, prm, products, stock) {
       row.before = p.category || '—'; row.after = prm.category;
       if (p.category === prm.category) { row.skip = 'Ya está en esa categoría'; return row; }
       row.patch = { category: prm.category };
+      if (extraCatsOf(p).includes(prm.category)) row.patch.extraCategories = cleanExtraCats(p.extraCategories, prm.category); // la nueva principal sale de las extras
     } else if (action === 'available') {
       const on = prm.available !== 'paused';
       row.before = p.available !== false ? 'Activo' : 'Pausado'; row.after = on ? 'Activo' : 'Pausado';
@@ -12209,6 +12259,7 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, revC, sele
         <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.2, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', wordBreak: 'break-word' }}>{p.name}</span>
           {p.noShipping === true && <span data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10.5, fontWeight: 600, color: '#5B4A63' }}>◇ Sin envío</span>}
+          {extraCatsOf(p).length > 0 && <span data-testid="badgeExtraCats" style={{ fontSize: 10.5, fontWeight: 600, color: '#5B4A63' }}>◇ También en {extraCatsOf(p).join(', ')}</span>}
           <ReviewsBadge c={revC} />
           <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <span aria-hidden="true" title={active ? 'Activo' : 'Pausado'} style={{ width: 8, height: 8, borderRadius: '50%', background: active ? '#10B981' : '#B8AEBF', flexShrink: 0 }} />
@@ -13255,7 +13306,7 @@ function App() {
     if (r && r.reorder) setReorderPts(r.reorder);
   };
   const filtered = products.filter(p => {
-    if (filter !== 'all' && p.category !== filter) return false;
+    if (filter !== 'all' && !inCat(p, filter)) return false;
     if (search && !productMatchesSearch(p, search)) return false;
     if (stockFilter === 'out' && !outSet.has(String(p.id))) return false;
     if (stockFilter === 'low' && !lowSet.has(String(p.id))) return false;
@@ -13498,7 +13549,7 @@ function App() {
             <div className="adm-scrollx" role="group" aria-label="Filtrar por categoría"
               style={{ display: 'flex', gap: 6, flexWrap: isMobile ? 'nowrap' : 'wrap', overflowX: isMobile ? 'auto' : 'visible', margin: isMobile ? '0 -12px 10px' : '0 0 12px', padding: isMobile ? '2px 12px' : 0 }}>
               {['all', ...categories].map(cat => {
-                const cnt = cat === 'all' ? products.length : products.filter(p => p.category === cat).length;
+                const cnt = cat === 'all' ? products.length : products.filter(p => inCat(p, cat)).length;
                 const on = filter === cat;
                 return (
                   <button key={cat} type="button" onClick={() => setFilter(cat)} aria-pressed={on}
