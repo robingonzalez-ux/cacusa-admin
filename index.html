@@ -1314,7 +1314,41 @@ function RefBadge({ n, style }) {
     style={{ fontSize: 10, fontWeight: 800, color: n ? '#15803D' : '#B45309', background: n ? '#DCFCE7' : '#FEF3C7', padding: '2px 7px', borderRadius: 99, whiteSpace: 'nowrap', ...style }}>◇ {n} foto{n === 1 ? '' : 's'} real{n === 1 ? '' : 'es'}</span>;
 }
 
-function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canUp, canDown, stockQty, onStockSave, refN, select, sortMode, hintId, insight }) {
+// Leyenda de reseñas por producto: una sola lectura de /reviews/list (todo el árbol, ya existente en el
+// Worker) cuenta aprobadas y por aprobar por producto. Se refresca al montar y cuando cambia el total
+// de pendientes (aprobar/eliminar desde la campana o la ficha).
+function useReviewCounts(token, pendingTotal) {
+  const [counts, setCounts] = useState(null);
+  useEffect(() => {
+    if (!token) return;
+    let dead = false;
+    (async () => {
+      try {
+        const r = await apiCall('reviews/list', { token });
+        const out = {};
+        for (const [pid, revs] of Object.entries((r && r.byProduct) || {})) {
+          let ok = 0, pend = 0;
+          for (const v of Array.isArray(revs) ? revs : []) { if (!v) continue; if (v.approved === false) pend++; else ok++; }
+          out[String(pid)] = { ok, pend };
+        }
+        if (!dead) setCounts(out);
+      } catch (_) { /* sin conteo: no se muestra leyenda */ }
+    })();
+    return () => { dead = true; };
+  }, [token, pendingTotal]);
+  return counts;
+}
+function ReviewsBadge({ c, style }) {
+  if (!c) return null;
+  const ok = c.ok || 0, pend = c.pend || 0;
+  return (
+    <span data-testid="reviewsBadge" style={{ fontSize: 10.5, fontWeight: 600, color: ok ? '#5B4A63' : '#9A8CA0', ...style }}>
+      {ok > 0 ? `${ok} ${ok === 1 ? 'reseña' : 'reseñas'}` : 'Sin reseñas'}
+      {pend > 0 && <span data-testid="reviewsPending" style={{ color: '#B45309', fontWeight: 700 }}>{` · ${pend} por aprobar`}</span>}
+    </span>
+  );
+}
+function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canUp, canDown, stockQty, onStockSave, refN, revC, select, sortMode, hintId, insight }) {
   const active = p.available !== false;
   return (
     <div data-testid="productCard" style={{ background: 'white', borderRadius: 18, overflow: 'hidden', boxShadow: select && select.checked ? '0 0 0 3px #9B5DE5' : '0 2px 14px rgba(0,0,0,.07)', opacity: active || select ? 1 : .52, transition: 'all .25s', display: 'flex', flexDirection: 'column', animation: 'fadeIn .3s ease' }}>
@@ -1347,6 +1381,7 @@ function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canU
         <div style={{ fontSize: 14, fontWeight: 700, color: '#1a1a1a', lineHeight: 1.3, flex: 1 }}>{p.name}</div>
         {p.personalized && <div style={{ fontSize: 10, color: '#9B5DE5', fontWeight: 600 }}>✦ Personalizable</div>}
         {p.noShipping === true && <div data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10, color: '#5B4A63', fontWeight: 600 }}>◇ Sin envío</div>}
+        <ReviewsBadge c={revC} />
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontWeight: 800, color: '#C9A84C', fontSize: 15 }}>${p.price}</span>
           {p.oldPrice && <span style={{ fontSize: 12, color: '#707070', textDecoration: 'line-through' }}>${p.oldPrice}</span>}
@@ -12150,7 +12185,7 @@ function InsightLine({ insight, compact }) {
     </span>
   );
 }
-function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, sortMode, onMoveUp, onMoveDown, canUp, canDown, hintId, insight }) {
+function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, revC, select, sortMode, onMoveUp, onMoveDown, canUp, canDown, hintId, insight }) {
   const active = p.available !== false;
   const promo = promoIsActive(p);
   const img = productImageUrl(p);
@@ -12174,6 +12209,7 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, so
         <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.2, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', wordBreak: 'break-word' }}>{p.name}</span>
           {p.noShipping === true && <span data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10.5, fontWeight: 600, color: '#5B4A63' }}>◇ Sin envío</span>}
+          <ReviewsBadge c={revC} />
           <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <span aria-hidden="true" title={active ? 'Activo' : 'Pausado'} style={{ width: 8, height: 8, borderRadius: '50%', background: active ? '#10B981' : '#B8AEBF', flexShrink: 0 }} />
             <span style={SR_ONLY}>{active ? 'Activo' : 'Pausado'}.</span>
@@ -12579,6 +12615,7 @@ function App() {
   const refCounts = useRefCounts(session && session.token);
   // Centro de avisos (campana): reseñas pendientes (sondeo con backoff), último visto por usuario, paneles.
   const revInbox = usePendingReviews(session && session.token);
+  const revCounts = useReviewCounts(session && session.token, revInbox.total);
   const notifSeen = useNotifSeen(session && session.username);
   const [showNotif, setShowNotif]       = useState(false);
   const [showRevInbox, setShowRevInbox] = useState(false);
@@ -13555,6 +13592,7 @@ function App() {
                   stockQty: stock ? stockOf(stock, p.id) : null,
                   onStockSave: stock ? saveStock : null,
                   refN: refCounts ? (refCounts[String(p.id)] || 0) : null,
+                  revC: revCounts ? (revCounts[String(p.id)] || { ok: 0, pend: 0 }) : null,
                   select: bulkMode ? { checked: bulkSel.includes(String(p.id)), onChange: () => setBulkSel(s => s.includes(String(p.id)) ? s.filter(x => x !== String(p.id)) : [...s, String(p.id)]) } : null,
                   sortMode, hintId: 'stockHint', insight: insightOf(p)
                 };
