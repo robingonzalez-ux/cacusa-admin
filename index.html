@@ -2757,6 +2757,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
 
   const save = async () => {
     if (!form.name.trim() || !form.price || !stockOk || !costOk) return;
+    if (!(Number(form.price) > 0)) { setTranslateWarn('El precio debe ser mayor que $0 (un precio negativo o en cero rompe el pago con Square).'); return; }
     setTranslateWarn('');
     let name_en = (form.name_en || '').trim();
     let description_en = (form.description_en || '').trim();
