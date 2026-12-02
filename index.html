@@ -1346,6 +1346,7 @@ function ProductCard({ p, onEdit, onDelete, onToggle, onMoveUp, onMoveDown, canU
         </div>
         <div style={{ fontSize: 14, fontWeight: 700, color: '#1a1a1a', lineHeight: 1.3, flex: 1 }}>{p.name}</div>
         {p.personalized && <div style={{ fontSize: 10, color: '#9B5DE5', fontWeight: 600 }}>✦ Personalizable</div>}
+        {p.noShipping === true && <div data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10, color: '#5B4A63', fontWeight: 600 }}>◇ Sin envío</div>}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontWeight: 800, color: '#C9A84C', fontSize: 15 }}>${p.price}</span>
           {p.oldPrice && <span style={{ fontSize: 12, color: '#707070', textDecoration: 'line-through' }}>${p.oldPrice}</span>}
@@ -2793,6 +2794,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       oldPrice: form.oldPrice ? Number(form.oldPrice) : null,
       tag: form.tag || null,
       available: form.available !== false,
+      noShipping: form.noShipping === true ? true : undefined, // solo se guarda si está marcada
       surcharge: !!form.surcharge,
       market,
       promo,
@@ -3077,6 +3079,15 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
             <input type="checkbox" data-testid="pmGift" checked={giftDraft} onChange={e => setGiftDraft(e.target.checked)} style={{ width: 20, height: 20, accentColor: '#E8508A', flexShrink: 0 }} />
             En la colección Regalos <span aria-hidden="true" style={{ color: '#E8508A' }}>♡</span>
           </label>
+          {/* 2 dic: casilla "No cobrar envío". Se guarda solo si está marcada (noShipping: true en
+              data/products.json); la tienda y los Workers suman envío solo si alguna línea del carrito lo cobra. */}
+          <div style={{ gridColumn: 'span 2', background: form.noShipping ? '#FCE8F3' : '#FAF7FB', borderRadius: 12, padding: '6px 12px' }}>
+            <label htmlFor="pmNoShip" style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 44, fontSize: 14, fontWeight: 700, color: '#1A1118', cursor: 'pointer' }}>
+              <input id="pmNoShip" type="checkbox" data-testid="pmNoShip" checked={form.noShipping === true} onChange={e => set('noShipping', e.target.checked)} aria-describedby="pmNoShipHint" style={{ width: 20, height: 20, accentColor: '#E8508A', flexShrink: 0 }} />
+              No cobrar envío por este producto
+            </label>
+            <div id="pmNoShipHint" style={{ fontSize: 12, color: '#5B4A63', margin: '0 0 6px 30px', lineHeight: 1.4 }}>Úsala para pruebas o productos que no se envían. Si todo el carrito es así, no se suma envío.</div>
+          </div>
           <div>
             <label htmlFor="pmStock" style={lbl}>Stock (unidades)</label>
             <input id="pmStock" data-testid="pmStock" type="number" inputMode="numeric" min={0} max={9999} step={1} value={stockDraft} onChange={e => setStockDraft(e.target.value)} aria-describedby="pmStockHint" style={{ ...inp, borderColor: stockOk ? '#e4e4e4' : '#FCA5A5' }} />
@@ -12162,6 +12173,7 @@ function ProductRow({ p, onEdit, onMenu, stockQty, onStockSave, refN, select, so
         </span>
         <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.2, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', wordBreak: 'break-word' }}>{p.name}</span>
+          {p.noShipping === true && <span data-testid="badgeNoShip" title="Este producto no cobra envío" style={{ fontSize: 10.5, fontWeight: 600, color: '#5B4A63' }}>◇ Sin envío</span>}
           <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <span aria-hidden="true" title={active ? 'Activo' : 'Pausado'} style={{ width: 8, height: 8, borderRadius: '50%', background: active ? '#10B981' : '#B8AEBF', flexShrink: 0 }} />
             <span style={SR_ONLY}>{active ? 'Activo' : 'Pausado'}.</span>
