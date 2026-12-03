@@ -3391,6 +3391,7 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
   const [heightIn, setHeightIn] = React.useState(String(def.heightIn ?? ''));
   const [error, setError] = React.useState('');
   const [rate, setRate] = React.useState(null);
+  const [copied, setCopied] = React.useState(false);
   const [rateBusy, setRateBusy] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const c = order.cliente || {};
@@ -3423,7 +3424,7 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
     }
   };
   return (
-    <Modal onClose={onClose} label="Envío USPS">
+    <Modal onClose={onClose} label="Envío USPS" boxStyle={{ maxWidth: 520, maxHeight: '92vh', overflowY: 'auto' }}>
       <h3 style={{ margin: '0 0 12px', fontSize: 16, color: '#1A1118' }}>📦 Envío USPS</h3>
       <div style={{ fontSize: 13, color: '#5B4A63', background: '#FAF7FB', borderRadius: 10, padding: '10px 12px', marginBottom: 14 }}>
         <div style={{ fontWeight: 700, marginBottom: 4 }}>{c.nombre} {c.apellido}</div>
@@ -3479,13 +3480,38 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
             </div>
             <div style={{ color: '#5B6B7F' }}>No se compró nada.</div>
             <details style={{ marginTop: 6, color: '#5B6B7F' }}>
-              <summary style={{ cursor: 'pointer' }}>Ver detalles técnicos</summary>
-              {rate.commercialPublished && <div>Comercial publicado (sin descuento): {money(rate.commercialPublished) || '—'}</div>}
-              {Array.isArray(rate.intentos) && rate.intentos.map((x, i) => (
-                <div key={i}>Intento {i + 1} ({x.como}): {x.price != null ? '$' + Number(x.price).toFixed(2) : x.error}</div>
-              ))}
-              {rate.claims && <div style={{ overflowWrap: 'anywhere' }}>{rate.claims}</div>}
-              <div>{rate.version || 'versión anterior del servidor'}</div>
+              <summary style={{ cursor: 'pointer', minHeight: 32, display: 'flex', alignItems: 'center' }}>Ver detalles técnicos</summary>
+              {(() => {
+                // Una línea por dato (antes era un solo bloque larguísimo que obligaba a achicar el zoom):
+                // intentos de precio, luego los datos del token y el registro, cada uno en su línea.
+                const short = t => { const x = String(t == null ? '' : t); return x.length > 170 ? x.slice(0, 170) + '…' : x; };
+                const lines = [];
+                if (rate.commercialPublished) lines.push({ k: 'Comercial publicado (sin descuento)', v: money(rate.commercialPublished) || '—' });
+                (Array.isArray(rate.intentos) ? rate.intentos : []).forEach((x, i) => lines.push({ k: `Intento ${i + 1} (${x.como})`, v: x.price != null ? '$' + Number(x.price).toFixed(2) : short(x.error), full: x.price == null ? x.error : null, bad: x.price == null }));
+                String(rate.claims || '').split(' | ').forEach(sec => {
+                  const isLog = /^Registro/.test(sec);
+                  (isLog ? sec.replace(/^([^:]*\)?:)\s*/, '$1; ').split('; ') : sec.split(' ; ')).forEach(t => { t = t.trim(); if (t) lines.push({ k: '', v: t }); });
+                });
+                lines.push({ k: 'Versión del servidor', v: rate.version || 'anterior' });
+                const plain = lines.map(l => (l.k ? l.k + ': ' : '') + (l.full || l.v)).join('\n');
+                const copy = async () => { try { await navigator.clipboard.writeText(plain); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch (_) {} };
+                return (
+                  <div>
+                    <div data-testid="uspsDetails" tabIndex={0} aria-label="Detalles técnicos de la cotización"
+                      style={{ marginTop: 6, maxHeight: 260, overflowY: 'auto', background: 'white', border: '1px solid #DCE6F2', borderRadius: 8, padding: '8px 10px', fontSize: 11.5, lineHeight: 1.5, color: '#3B4A5C' }}>
+                      {lines.map((l, i) => (
+                        <div key={i} title={l.full || undefined} style={{ overflowWrap: 'anywhere', padding: '2px 0', borderBottom: '1px solid #F0F4F9', color: l.bad ? '#B91C1C' : undefined }}>
+                          {l.k ? <><strong>{l.k}:</strong> {l.v}</> : l.v}
+                        </div>
+                      ))}
+                    </div>
+                    <button type="button" onClick={copy} data-testid="uspsCopy"
+                      style={{ marginTop: 6, minHeight: 44, padding: '0 14px', background: '#EEF4FB', color: '#1E3A5F', border: 'none', borderRadius: 99, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>
+                      {copied ? 'Copiado ✓' : 'Copiar detalles'}
+                    </button>
+                  </div>
+                );
+              })()}
             </details>
           </div>
         );
