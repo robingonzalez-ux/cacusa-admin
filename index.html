@@ -3381,7 +3381,141 @@ function loadQuagga() {
 // REAL en producción, con confirmación previa porque cobra franqueo de la cuenta EPS. Lo
 // normal es comprar en Click-N-Ship (más barato) y pegar el tracking. El modo de prueba de
 // USPS se quitó por completo (decisión de la usuaria): nada llama a apis-tem.
-function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
+// ── Verificar dirección con USPS (7 dic) ────────────────────────────────────────────────────────
+// El Worker (/usps/address-check, API Addresses 3.0) guarda el resultado en order.addrCheck con un
+// hash de la dirección consultada. addrHashOf() es la MISMA función del Worker: si el hash coincide
+// con la dirección actual, el resultado sigue vigente y se muestra sin volver a consultar a USPS.
+// hashSug = hash de la dirección tal como queda al aplicar la sugerida ("Usar la dirección de USPS").
+const ADDR_HASH_FIELDS = ['direccion', 'apto', 'ciudad', 'estado', 'zip', 'pais'];
+function addrNorm(v) { return String(v == null ? '' : v).trim().replace(/\s+/g, ' ').toUpperCase(); }
+function addrHashStr(str) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+function addrHashOf(cliente) {
+  const c = cliente || {};
+  return 'a1:' + addrHashStr(ADDR_HASH_FIELDS.map(k => addrNorm(c[k])).join('|'));
+}
+// Resultado vigente para la dirección actual del pedido, o null (misma regla que addrCheckCurrent).
+function addrCheckFor(order) {
+  const ac = order && order.addrCheck;
+  if (!ac || typeof ac !== 'object' || !ac.hash) return null;
+  const h = addrHashOf(order.cliente);
+  const view = { estado: ac.estado, sugerida: ac.sugerida || null, avisos: Array.isArray(ac.avisos) ? ac.avisos : [], nota: ac.nota || '', at: ac.at || null };
+  if (ac.hash === h) return { ...view, cambios: Array.isArray(ac.cambios) ? ac.cambios : [] };
+  if (ac.hashSug && ac.hashSug === h) return { ...view, cambios: [], aplicada: true };
+  return null;
+}
+// Patch de "Usar la dirección de USPS": solo la dirección (nombre/teléfono/correo no se tocan); un
+// campo vacío de USPS no borra el guardado y, si USPS no trae apto, se conserva el que había.
+function addrPatchFromSug(cliente, s) {
+  const c = cliente || {};
+  return { direccion: s.direccion || c.direccion || '', apto: s.apto || c.apto || '', ciudad: s.ciudad || c.ciudad || '', estado: s.estado || c.estado || '', zip: s.zip || c.zip || '' };
+}
+const ADDR_ESTADO = {
+  ok:            { tone: 'ok',   t: '✓ USPS verificó la dirección' },
+  falta_apto:    { tone: 'warn', t: 'Falta el número de apartamento o suite', h: 'USPS encontró el edificio pero necesita el apto/suite. Pídeselo a la clienta.' },
+  varias:        { tone: 'warn', t: 'USPS encontró varias direcciones', h: 'Con estos datos no se sabe cuál es. Confirma la calle y el número con la clienta.' },
+  sin_confirmar: { tone: 'warn', t: 'USPS no pudo confirmar la dirección', h: 'Revísala con la clienta antes de enviar.' },
+  no_entregable: { tone: 'bad',  t: 'USPS no puede entregar en esta dirección', h: 'Corrige la dirección con la clienta (calle, número, ciudad, ZIP).' },
+};
+const ADDR_AVISO = {
+  desocupada: 'USPS la marca como desocupada',
+  apartado:   'Es un apartado postal (PO Box)',
+  cmra:       'Es un buzón comercial (CMRA, tipo tienda de casilleros)',
+  no_segura:  'USPS la marca como lugar no seguro para dejar paquetes',
+};
+const ADDR_CAMPO = { direccion: 'calle', apto: 'apto', ciudad: 'ciudad', estado: 'estado', zip: 'ZIP' };
+const ADDR_TONE = {
+  ok:   { bg: '#ECFDF5', fg: '#166534', bd: '#86EFAC' },
+  warn: { bg: '#FFFBEB', fg: '#92400E', bd: '#FCD34D' },
+  bad:  { bg: '#FEF2F2', fg: '#B91C1C', bd: '#FCA5A5' },
+};
+function addrSugLine(s) {
+  if (!s) return '';
+  const zip = s.zip ? s.zip + (s.zip4 ? '-' + s.zip4 : '') : '';
+  return [s.direccion, s.apto, s.ciudad, [s.estado, zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+}
+// Texto corto del problema (para los avisos de confirmación antes de comprar la guía).
+function addrProblemText(v) {
+  const e = ADDR_ESTADO[v.estado] || ADDR_ESTADO.sin_confirmar;
+  return e.t + (v.nota ? ' (' + String(v.nota).slice(0, 160) + ')' : '');
+}
+function AddrCheckResult({ view, onApply, applyBusy, compact }) {
+  if (!view) return null;
+  const e = ADDR_ESTADO[view.estado] || ADDR_ESTADO.sin_confirmar;
+  const tone = ADDR_TONE[e.tone];
+  const s = view.sugerida;
+  const zip4 = view.estado === 'ok' && s && s.zip && s.zip4 ? ' · ZIP+4: ' + s.zip + '-' + s.zip4 : '';
+  const fecha = view.at ? new Date(view.at).toLocaleDateString('es-EC', { day: '2-digit', month: 'short' }) : '';
+  return (
+    <div data-testid="addrCheckResult" data-estado={view.estado} role={e.tone === 'bad' ? 'alert' : 'status'} aria-live={e.tone === 'bad' ? 'assertive' : 'polite'}
+      style={{ marginTop: 6, background: tone.bg, color: tone.fg, border: '1px solid ' + tone.bd, borderRadius: 10, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+      <div style={{ fontWeight: 800 }}>{e.t}{zip4}</div>
+      {!compact && e.h && <div>{e.h}</div>}
+      {view.estado !== 'ok' && view.nota && <div style={{ opacity: .9 }}>USPS: {String(view.nota).slice(0, 200)}</div>}
+      {view.avisos.length > 0 && (
+        <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+          {view.avisos.map(a => <li key={a} data-testid="addrAviso">{ADDR_AVISO[a] || a}</li>)}
+        </ul>
+      )}
+      {view.aplicada && <div style={{ marginTop: 2 }}>Dirección de USPS aplicada.</div>}
+      {!compact && view.cambios.length > 0 && s && (
+        <div style={{ marginTop: 6, background: 'rgba(255,255,255,.7)', borderRadius: 8, padding: '6px 8px', color: '#1A1118' }}>
+          <div><strong>USPS sugiere:</strong> <span data-testid="addrSugerida">{addrSugLine(s)}</span></div>
+          <div style={{ color: '#5B4A63' }}>Cambia: {view.cambios.map(k => ADDR_CAMPO[k] || k).join(', ')}</div>
+          {onApply && (
+            <button type="button" data-testid="addrApply" onClick={onApply} disabled={applyBusy}
+              style={{ marginTop: 6, minHeight: 44, padding: '0 14px', background: '#7A5F8A', color: 'white', border: 'none', borderRadius: 99, fontWeight: 700, fontSize: 12, fontFamily: 'inherit', cursor: applyBusy ? 'default' : 'pointer' }}>
+              Usar la dirección de USPS
+            </button>
+          )}
+        </div>
+      )}
+      {!compact && fecha && <div style={{ marginTop: 4, fontSize: 11, opacity: .8 }}>Verificada el {fecha}</div>}
+    </div>
+  );
+}
+// Botón "Verificar dirección" + resultado, en la tarjeta del pedido (solo EE.UU.).
+function AddrCheckPanel({ order, token, onAddrCheck, onClienteUpdate }) {
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const view = addrCheckFor(order);
+  const run = async () => {
+    if (busy) return;
+    setBusy(true); setError('');
+    try {
+      const r = await apiCall('usps/address-check', { token, orderId: order.id, ...(view ? { force: true } : {}) });
+      if (r && r.addrCheck) onAddrCheck && onAddrCheck(order, r.addrCheck);
+    } catch (e) {
+      setError(e && e.status === 502 ? (e.message || 'USPS no respondió.') : (e && e.message) || 'No se pudo verificar la dirección.');
+    } finally { setBusy(false); }
+  };
+  const apply = () => {
+    if (!view || !view.sugerida) return;
+    onClienteUpdate && onClienteUpdate(order, addrPatchFromSug(order.cliente, view.sugerida));
+  };
+  return (
+    <>
+      <button type="button" data-testid="addrCheckBtn" onClick={run} disabled={busy}
+        style={{ minHeight: 44, padding: '0 14px', background: '#F3EFF5', color: '#5B3F6E', border: '1.5px solid #E5DCE8', borderRadius: 99, fontWeight: 700, fontSize: 12, fontFamily: 'inherit', cursor: busy ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
+        {busy ? 'Verificando…' : view ? 'Verificar de nuevo' : 'Verificar dirección'}
+      </button>
+      <div style={{ flexBasis: '100%', minWidth: 0 }}>
+        {error && <div role="alert" data-testid="addrCheckError" style={{ marginTop: 6, background: '#FEF2F2', color: '#B91C1C', borderRadius: 10, padding: '8px 10px', fontSize: 12, overflowWrap: 'anywhere' }}>{error}</div>}
+        <AddrCheckResult view={view} onApply={onClienteUpdate ? apply : null} />
+      </div>
+    </>
+  );
+}
+
+function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess, onAddrCheck }) {
   const srOnly = { position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0,0,0,0)', whiteSpace: 'nowrap', border: 0 };
   const def = uspsDefault || DEFAULT_SHIPPING.uspsDefaultPackage;
   // Precargados con el default de Envíos; se pueden ajustar antes de cotizar.
@@ -3396,7 +3530,10 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
   const [payCheck, setPayCheck] = React.useState(null);
   const [payBusy, setPayBusy] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const [addrMsg, setAddrMsg] = React.useState(null);   // error al verificar la dirección (no bloquea)
+  const [addrView, setAddrView] = React.useState(null); // verificación hecha al apretar "Generar"
   const c = order.cliente || {};
+  const addrShown = addrCheckFor(order) || addrView;
   const checkRate = async () => {
     const w = Number(weightOz), l = Number(lengthIn), wi = Number(widthIn), h = Number(heightIn);
     if (!(w > 0 && l > 0 && wi > 0 && h > 0)) { setError('Peso y las 3 dimensiones del paquete son obligatorios.'); return; }
@@ -3421,8 +3558,33 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
   const generate = async () => {
     const w = Number(weightOz), l = Number(lengthIn), wi = Number(widthIn), h = Number(heightIn);
     if (!(w > 0 && l > 0 && wi > 0 && h > 0)) { setError('Peso y las 3 dimensiones del paquete son obligatorios.'); return; }
+    // 7 dic: antes de comprar, la dirección se verifica con USPS (si no hay una verificación vigente
+    // para la dirección actual). Un problema o un error de USPS no bloquea: se avisa y se pide
+    // confirmación explícita; Cancelar es la opción segura.
+    setError(''); setAddrMsg(null);
+    let ac = addrCheckFor(order);
+    if (!ac) {
+      setBusy(true);
+      try {
+        const r = await apiCall('usps/address-check', { token, orderId: order.id });
+        if (r && r.addrCheck) onAddrCheck && onAddrCheck(order, r.addrCheck);
+        ac = { estado: r.estado, avisos: Array.isArray(r.avisos) ? r.avisos : [], nota: r.nota || '', sugerida: r.sugerida || null, cambios: Array.isArray(r.cambios) ? r.cambios : [], at: r.at || null };
+      } catch (e) {
+        const msg = (e && e.message) || 'error de red';
+        const deUsps = !(e && e.status === 400);
+        setAddrMsg({ tone: 'warn', text: (deUsps ? 'No se pudo verificar la dirección con USPS: ' : 'La dirección está incompleta: ') + msg });
+        setBusy(false);
+        if (!window.confirm((deUsps ? 'No se pudo verificar la dirección con USPS' : 'La dirección está incompleta') + ':\n' + msg + '\n\n¿Generar la guía igual?')) return;
+      }
+      setBusy(false);
+    }
+    if (ac) setAddrView(ac);
+    if (ac && ac.estado !== 'ok') {
+      if (!window.confirm('USPS encontró un problema con la dirección:\n' + addrProblemText(ac) + '\n\nLo seguro es corregirla antes de comprar la guía. ¿Generar la guía igual?')) return;
+    }
+    const avisosTxt = ac && ac.avisos.length ? '\n\nAviso de USPS: ' + ac.avisos.map(a => ADDR_AVISO[a] || a).join('; ') + '.' : '';
     const quoted = rate && rate.commercial && rate.commercial.price != null ? ` (cotizado: $${Number(rate.commercial.price).toFixed(2)})` : '';
-    if (!window.confirm(`Esto compra una guía REAL de USPS${quoted} y la cobra a la cuenta EPS. Se guarda en el pedido y la clienta recibe el correo de envío.\n\nLo normal es comprar en Click-N-Ship (más barato). ¿Generar igual?`)) return;
+    if (!window.confirm(`Esto compra una guía REAL de USPS${quoted} y la cobra a la cuenta EPS. Se guarda en el pedido y la clienta recibe el correo de envío.${avisosTxt}\n\nLo normal es comprar en Click-N-Ship (más barato). ¿Generar igual?`)) return;
     setBusy(true); setError('');
     try {
       const data = await apiCall('order/usps-label', { token, orderId: order.id, weightOz: w, lengthIn: l, widthIn: wi, heightIn: h });
@@ -3441,6 +3603,8 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
         <div>{c.direccion}{c.apto ? ', ' + c.apto : ''}</div>
         <div>{c.ciudad}, {c.estado} {c.zip}</div>
         <div>{c.pais}</div>
+        {addrShown && <AddrCheckResult view={addrShown} compact />}
+        {addrMsg && <div role="alert" data-testid="uspsAddrMsg" style={{ marginTop: 6, background: '#FFFBEB', color: '#92400E', border: '1px solid #FCD34D', borderRadius: 10, padding: '8px 10px', fontSize: 12, overflowWrap: 'anywhere' }}>{addrMsg.text}</div>}
       </div>
       <label htmlFor="uspsWeightOz" style={{ fontSize: 12, fontWeight: 700, color: '#5B4A63', display: 'block', marginBottom: 4 }}>
         Peso del paquete (oz)
@@ -6736,7 +6900,7 @@ function autoDeliveredText(o) {
 const SvgCamera = () => <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg>;
 const SvgChat = () => <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" /></svg>;
 
-function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onEntregaUndo, onCancelPickup, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport, onEnvioQuote }) {
+function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onAddrCheck, onEntregaUndo, onCancelPickup, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport, onEnvioQuote }) {
   const open = onToggle ? !!expanded : true;
   // Envío por cotizar (wave 2): pedidos a Colombia/Perú/México/otros nacen con envío $0; al
   // cotizarlo por WhatsApp se anota acá y el Worker lo suma al total.
@@ -7042,10 +7206,13 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
               </div>
             </div>
           ) : (
-            <button onClick={openEditAddr}
-              style={{ marginTop: 4, fontSize: 11, fontWeight: 700, color: '#7A5F8A', background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}>
-              ✎ Editar dirección
-            </button>
+            <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <button onClick={openEditAddr}
+                style={{ minHeight: isUsOrder ? 44 : undefined, fontSize: 11, fontWeight: 700, color: '#7A5F8A', background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}>
+                ✎ Editar dirección
+              </button>
+              {isUsOrder && !archived && <AddrCheckPanel order={order} token={token} onAddrCheck={onAddrCheck} onClienteUpdate={onClienteUpdate} />}
+            </div>
           )}
           {order.pago === 'Lovers' && !order.cliente?.direccion && (
             <div style={{ marginTop: 6, background: '#FFF7E6', border: '1px solid #F5C77A', borderRadius: 10, padding: '8px 10px', fontSize: 12, color: '#8A6416' }}>
@@ -7314,6 +7481,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           order={order}
           token={token}
           uspsDefault={uspsDefault}
+          onAddrCheck={onAddrCheck}
           onClose={() => setShowLabelModal(false)}
           onSuccess={data => {
             setShowLabelModal(false);
@@ -13857,6 +14025,8 @@ function App() {
             onTrackingChange: (ord, tracking) => updateOrderRemote(ord, { tracking }),
             onCarrierChange: (ord, carrier) => updateOrderRemote(ord, { carrier }),
             onClienteUpdate: (ord, updates) => updateOrderRemote(ord, { cliente: updates }),
+            // 7 dic: verificación de USPS (no cambia updatedAt en el servidor): solo se anota en la tarjeta.
+            onAddrCheck: (ord, ac) => setOrders(prev => prev.map(x => x.id === ord.id ? { ...x, addrCheck: ac } : x)),
             onCancelPickup: cn => apiCall('usps/cancel-pickup', { token: session.token, confirmationNumber: cn }).then(() => loadData(true)),
             onEntregaUndo: ord => apiCall('order/entrega-undo', { token: session.token, id: ord.id, baseUpdatedAt: ord.updatedAt || null })
               .then(res => { if (res && res.order) replaceOrder(res.order); })
