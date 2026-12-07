@@ -4102,6 +4102,11 @@ function orderAllowsPieceLoad(o) {
 // Caja de Lovers sin sus 2 joyas cargadas (19 nov): no se deja marcar Enviado, generar la guía
 // ni pegar el tracking hasta cargarlas, así el inventario siempre se descuenta.
 const LOVERS_PIECES_REQUIRED = 2;
+// 8 dic (pedido de Robin): mientras no esté cargado todo el inventario, cargar las joyas de una caja de
+// Lovers es OPCIONAL: ya no bloquea marcar Enviado/Entregado, pegar el tracking, la guía USPS ni la
+// exportación a Click-N-Ship (solo queda el aviso en la tarjeta). Para volver a exigirlo: true.
+const LOVERS_PIECES_STRICT = false;
+function loversBlocks(o) { return LOVERS_PIECES_STRICT ? loversMissingPieces(o) : 0; }
 function isLoversBox(o) { return !!o && (o.pago === 'Lovers' || !!o.lote); }
 function loversMissingPieces(o) {
   if (!isLoversBox(o)) return 0;
@@ -6687,7 +6692,7 @@ function OrderStateChooser({ order, onChange, disabled }) {
   const ref = order.numero ? ' #' + order.numero : '';
   const pick = s => {
     if (disabled || s === estado) return;
-    if ((s === 'Enviado' || s === 'Entregado') && loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; }
+    if ((s === 'Enviado' || s === 'Entregado') && loversBlocks(order)) { window.alert(loversBlockMsg(order)); return; }
     const from = STATE_FLOW.indexOf(estado), to = STATE_FLOW.indexOf(s);
     if (from >= 3 && to < from && !window.confirm('El pedido' + ref + ' ya está "' + estado + '". ¿Volver a "' + s + '"?')) return;
     onChange(order, s);
@@ -6808,7 +6813,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
   const commitTracking      = v => {
     const t = String(v || '').trim();
     if (t === String(order.tracking || '').trim()) return;
-    if (t && loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); setTrackVal(order.tracking || ''); return; }
+    if (t && loversBlocks(order)) { window.alert(loversBlockMsg(order)); setTrackVal(order.tracking || ''); return; }
     onTrackingChange && onTrackingChange(order, t);
   };
   const handleTrackChange   = v => { setTrackVal(v); commitTracking(v); };
@@ -7178,7 +7183,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
       {order.lote && <div style={{ display: 'inline-block', fontSize: 11, fontWeight: 700, color: '#C0336E', background: '#FCE8F3', borderRadius: 99, padding: '2px 10px', width: 'fit-content' }}>♡ Lote Lovers {order.lote} · sale del 15 al 21</div>}
       {loversMissingPieces(order) > 0 && estado !== 'Cancelado' && (
         <div role="status" style={{ fontSize: 12, fontWeight: 600, color: '#92400E', background: '#FEF3C7', borderRadius: 8, padding: '6px 10px' }}>
-          Faltan {loversMissingPieces(order)} de {LOVERS_PIECES_REQUIRED} joyas por cargar antes de enviar.
+          Faltan {loversMissingPieces(order)} de {LOVERS_PIECES_REQUIRED} joyas por cargar{LOVERS_PIECES_STRICT ? ' antes de enviar' : ' (opcional por ahora; si las cargas, se descuentan del inventario)'}.
           <button type="button" onClick={suggestLovers} disabled={lovSug && lovSug.busy} data-testid="loversSuggest"
             style={{ marginLeft: 8, padding: '4px 10px', borderRadius: 99, border: 'none', background: '#1A1118', color: 'white', fontWeight: 700, fontSize: 11, cursor: 'pointer' }}>
             {lovSug && lovSug.busy ? 'Buscando…' : '✦ Sugerir ' + loversMissingPieces(order) + ' pieza' + (loversMissingPieces(order) === 1 ? '' : 's')}
@@ -7246,13 +7251,13 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
         </select>
         {trackVal && <div style={{ fontSize: 11, color: '#6B7280', marginTop: 4 }}>Tracking y transportista se incluyen en el mensaje WA al notificar estado "Enviado".</div>}
         {isUsOrder && !order.tracking && (
-          <button onClick={() => { if (loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; } setShowLabelModal(true); }}
+          <button onClick={() => { if (loversBlocks(order)) { window.alert(loversBlockMsg(order)); return; } setShowLabelModal(true); }}
             style={{ marginTop: 8, width: '100%', padding: '8px', background: '#3B82F6', color: 'white', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
             Envío USPS (cotizar / generar)
           </button>
         )}
         {isUsOrder && !order.tracking && onCnsExport && !archived && estado !== 'Cancelado' && (
-          <button type="button" data-testid="cardCnsExport" onClick={() => { if (loversMissingPieces(order)) { window.alert(loversBlockMsg(order)); return; } onCnsExport([order.id]); }}
+          <button type="button" data-testid="cardCnsExport" onClick={() => { if (loversBlocks(order)) { window.alert(loversBlockMsg(order)); return; } onCnsExport([order.id]); }}
             style={{ marginTop: 8, width: '100%', padding: '8px', background: 'white', color: '#1D4ED8', border: '1.5px solid #BFDBFE', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
             Exportar este pedido a Click-N-Ship
           </button>
@@ -11552,7 +11557,7 @@ function boardMoveProblem(order, to) {
   if (from === 'Cancelado') return 'Un pedido cancelado no se mueve desde el tablero.';
   if (from === 'Entregado') return 'Un pedido entregado ya no vuelve atrás desde el tablero.';
   if (from === 'Enviado' && BOARD_STATES.indexOf(to) < BOARD_STATES.indexOf(from)) return 'Un pedido Enviado ya avisó el envío: no vuelve atrás desde el tablero.';
-  if ((to === 'Enviado' || to === 'Entregado') && loversMissingPieces(order)) return loversBlockMsg(order);
+  if ((to === 'Enviado' || to === 'Entregado') && loversBlocks(order)) return loversBlockMsg(order);
   return '';
 }
 function orderLabel(o) { return o.numero ? '#' + o.numero : 'pedido ' + o.id; }
@@ -13859,7 +13864,7 @@ function App() {
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                   <ShippingMenu token={session.token} orders={liveOrders} onRefresh={() => loadData(true)} cnsRef={cnsRef} mobile={isMobile} uspsDefault={shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage}
                     onImported={(ord, tracking, markSent) => {
-                      const missing = loversMissingPieces(ord);
+                      const missing = loversBlocks(ord);
                       const patch = { tracking, carrier: 'USPS', ...(markSent && !missing && ord.estado !== 'Entregado' ? { estado: 'Enviado' } : {}) };
                       if (missing) setSyncMsg('⚠️ ' + loversBlockMsg(ord) + ' Se pegó el tracking pero quedó sin marcar Enviado.');
                       updateOrderRemote(ord, patch);
