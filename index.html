@@ -3596,54 +3596,138 @@ function UspsNotifyStatus({ order, token }) {
   );
 }
 
-// Botón "Pedir recolección de hoy" (Carrier Pickup) — no está atado a un pedido
-// puntual (el cartero pasa una vez por la dirección y se lleva TODO lo que esté listo
-// ese día), a diferencia de la cotización USPS, que sí es por pedido. El servidor ya
-// es idempotente por fecha (apretar 2 veces el mismo día devuelve la misma
-// confirmación), así que acá no hace falta ningún guard extra del lado del cliente.
-function PickupTodayButton({ token, asItem }) {
+// Recolección USPS (8 dic): Robin elige entre pedir la recolección (USPS asigna la PRÓXIMA fecha
+// disponible; el panel muestra antes la fecha estimada y después la que USPS confirmó) o llevarlo
+// él al correo. Cada pedido incluido queda marcado (`entrega`) para no volver a entrar en otra lista.
+// Por ahora solo 3 opciones (decisión de Robin: lo más simple); el Worker acepta exactamente estas.
+const PICKUP_LOCS = [['KNOCK_ON_DOOR', 'Toca la puerta'], ['FRONT_DOOR', 'Puerta principal'], ['MAILBOX', 'Buzón']];
+const pickupLocLabel = v => (PICKUP_LOCS.find(x => x[0] === v) || [v, v])[1];
+// 'YYYY-MM-DD' → "jueves 10 de diciembre" (o corto: "jue 10 dic")
+function fmtYmd(ymd, short) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(ymd || ''));
+  if (!m) return String(ymd || '');
+  return new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString('es', short ? { weekday: 'short', day: 'numeric', month: 'short' } : { weekday: 'long', day: 'numeric', month: 'long' }).replace(/[.,]/g, '');
+}
+const PK_BTN = { minHeight: 44, padding: '0 18px', borderRadius: 99, fontWeight: 800, fontSize: 14, border: 'none', cursor: 'pointer', fontFamily: 'inherit', width: '100%' };
+function PickupDialog({ token, mobile, onClose, onRefresh }) {
+  const [pre, setPre] = React.useState(null);
+  const [loadErr, setLoadErr] = React.useState('');
+  const [ubic, setUbic] = React.useState('KNOCK_ON_DOOR');
+  const [focusLoc, setFocusLoc] = React.useState('');
   const [busy, setBusy] = React.useState(false);
-  const [msg, setMsg] = React.useState(null);
-  // 21 oct (pickup-3): primero pregunta qué pedidos de hoy tienen tracking de USPS (incluidos los
-  // de Click-N-Ship), los muestra para confirmar y recién ahí pide la recolección.
-  const request = async () => {
-    setBusy(true); setMsg(null);
+  const [err, setErr] = React.useState('');
+  const [done, setDone] = React.useState(null);
+  React.useEffect(() => {
+    let alive = true;
+    apiCall('usps/schedule-pickup', { token, preview: true })
+      .then(p => { if (!alive) return; setPre(p); if (PICKUP_LOCS.some(x => x[0] === p.ubicacion)) setUbic(p.ubicacion); })
+      .catch(e => { if (alive) setLoadErr(e.message || 'No se pudo revisar los pedidos.'); });
+    return () => { alive = false; };
+  }, []);
+  const go = async dia => {
+    setBusy(true); setErr('');
     try {
-      const pre = await apiCall('usps/schedule-pickup', { token, preview: true });
-      if (pre.alreadyRequested) {
-        setMsg({ ok: true, text: `Ya se pidió la recolección de hoy — confirmación #${pre.confirmationNumber} (${pre.packageCount} paquete${pre.packageCount !== 1 ? 's' : ''}, ${pre.pickupDate}).` });
-        return;
-      }
-      // pickup-3: solo los pedidos del panel (tienda web + manuales); la cantidad no se edita.
-      if (!pre.detected) { setMsg({ ok: false, text: 'No hay pedidos de hoy con tracking de USPS en el panel. Pega el tracking en los pedidos primero.' + (pre.desde ? ' Dirección registrada para la recogida: ' + pre.desde + '.' : '') }); return; }
-      const n = pre.detected;
-      if (!window.confirm(`Pedir recolección USPS de ${n} paquete${n !== 1 ? 's' : ''} (el cartero toca la puerta y se los lleva):\n\n• ${(pre.clientas || []).join('\n• ')}\n\nDirección donde pasará el cartero: ${pre.desde || '(no disponible: actualiza el Worker)'}\n\nSi no es la dirección correcta, cancela.\n\nNo la pidas también en Click-N-Ship.`)) return;
-      const data = await apiCall('usps/schedule-pickup', { token });
-      setMsg({
-        ok: true,
-        text: data.alreadyRequested
-          ? `Ya se había pedido la recolección de hoy — confirmación #${data.confirmationNumber}.`
-          : `Recolección pedida para ${data.pickupDate} — confirmación #${data.confirmationNumber} (${data.packageCount} paquete${data.packageCount !== 1 ? 's' : ''}).`,
-      });
-    } catch (e) {
-      setMsg({ ok: false, text: e.message || 'No se pudo pedir la recolección.' });
-    } finally {
-      setBusy(false);
-    }
+      const body = { token, dia };
+      if (dia === 'hoy') body.ubicacion = ubic;
+      const data = await apiCall('usps/schedule-pickup', body);
+      setDone({ ...data, dia });
+      if (onRefresh) onRefresh();
+    } catch (e) { setErr(e.message || 'No se pudo completar.'); }
+    finally { setBusy(false); }
   };
+  const n = pre ? pre.detected : 0;
+  const pl = (k, a, b) => k + ' ' + (k === 1 ? a : b);
+  const note = { fontSize: 13, color: '#5B4A63', lineHeight: 1.5, margin: '0 0 10px' };
+  let body;
+  if (loadErr) body = <div role="alert" style={{ color: '#DC2626', fontSize: 14 }}>{loadErr}</div>;
+  else if (!pre) body = <div role="status" aria-live="polite" style={note}>Revisando pedidos…</div>;
+  else if (done) {
+    const distinta = done.dia === 'hoy' && !done.alreadyRequested && done.fechaEstimada && done.pickupDate !== done.fechaEstimada;
+    body = (
+      <div role="status" aria-live="polite" data-testid="pickupDone">
+        {done.dia === 'llevo' ? (
+          <p style={{ ...note, color: '#166534', fontWeight: 700 }}>Listo: {pl(done.marcados, 'pedido marcado', 'pedidos marcados')} como "Lo llevas tú" ({fmtYmd(done.fecha)}). No se pidió nada a USPS.</p>
+        ) : done.alreadyRequested ? (
+          <p style={{ ...note, color: '#166534', fontWeight: 700 }}>Ya había una recolección pedida para el {fmtYmd(done.pickupDate)}, confirmación #{done.confirmationNumber}. No se pidió otra.</p>
+        ) : (
+          <>
+            <p style={{ ...note, color: '#166534', fontWeight: 700 }}>Recolección pedida para el {fmtYmd(done.pickupDate)}. Confirmación #{done.confirmationNumber} ({pl(done.packageCount, 'paquete', 'paquetes')}).</p>
+            {distinta && <p data-testid="pickupDiff" style={{ ...note, background: '#FFF7E6', border: '1px solid #F2D49B', borderRadius: 10, padding: '10px 12px', color: '#6B4A00' }}>USPS asignó el {fmtYmd(done.pickupDate)} (estimábamos el {fmtYmd(done.fechaEstimada)}). Si no te sirve esa fecha, cancélala en usps.com con la confirmación #{done.confirmationNumber} o llévalo tú.</p>}
+            {done.fechaDeUsps === false && <p style={note}>USPS no devolvió la fecha; se muestra la estimada. Confírmala en usps.com con el número de confirmación.</p>}
+            {done.marcados < done.packageCount && <p style={note}>La recolección está pedida, pero no se pudo marcar {pl(done.packageCount - done.marcados, 'pedido', 'pedidos')} en el panel. No afecta a USPS.</p>}
+          </>
+        )}
+        <button type="button" onClick={onClose} style={{ ...PK_BTN, background: '#F3EFF5', color: '#5B4A63', marginTop: 6 }}>Cerrar</button>
+      </div>
+    );
+  } else {
+    const ex = pre.existente;
+    body = (
+      <div>
+        {ex && <p data-testid="pickupExisting" role="status" style={{ ...note, background: '#F3EFF5', borderRadius: 10, padding: '10px 12px', fontWeight: 700 }}>Ya hay una recolección pedida para el {fmtYmd(ex.pickupDate)}, confirmación #{ex.confirmationNumber}. No la pidas de nuevo.</p>}
+        {!n ? (
+          <p style={note}>No hay pedidos nuevos con tracking de USPS para entregar. Los que ya tienen su recogida o entrega marcada no aparecen.{pre.desde ? ' Dirección registrada para la recogida: ' + pre.desde + '.' : ''}</p>
+        ) : (
+          <>
+            <p style={{ ...note, fontWeight: 700, color: '#1A1118' }}>{pl(n, 'pedido incluido', 'pedidos incluidos')}:</p>
+            <ul data-testid="pickupList" style={{ margin: '0 0 10px', paddingLeft: 20, fontSize: 13, color: '#1A1118', lineHeight: 1.6 }}>
+              {(pre.clientas || []).map((c, i) => <li key={i}>{c}</li>)}
+            </ul>
+            <p style={note}><b>Dirección donde pasará el cartero:</b> {pre.desde || '(no disponible: actualiza el Worker)'}. Si no es correcta, cierra esto.</p>
+            {!ex && (
+              <>
+                <div role="radiogroup" aria-labelledby="pickupLocH" data-testid="pickupLoc">
+                  <div id="pickupLocH" style={{ fontSize: 13, fontWeight: 700, color: '#1A1118', marginBottom: 6 }}>Dónde recoge el cartero</div>
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                    {PICKUP_LOCS.map(([v, l]) => {
+                      const on = ubic === v;
+                      return (
+                        <label key={v} data-testid={'pickupLoc-' + v} style={{ position: 'relative', flex: 1, minHeight: 56, boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'center', textAlign: 'center', padding: '6px 4px', borderRadius: 12, cursor: busy ? 'default' : 'pointer', fontSize: 13, fontWeight: 800, lineHeight: 1.2,
+                          border: on ? '2px solid #C0336E' : '2px solid #E5DDEA', background: on ? '#FCEAF2' : 'white', color: on ? '#8E1F52' : '#5B4A63',
+                          boxShadow: focusLoc === v ? '0 0 0 3px rgba(155,93,229,.45)' : 'none' }}>
+                          <input type="radio" name="pickupLoc" value={v} checked={on} disabled={busy} onChange={() => setUbic(v)} onFocus={() => setFocusLoc(v)} onBlur={() => setFocusLoc('')}
+                            style={{ position: 'absolute', opacity: 0, inset: 0, width: '100%', height: '100%', margin: 0, cursor: 'inherit' }} />
+                          <span>{on ? '✓ ' : ''}{l}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+                <p data-testid="pickupEst" style={note}><b>Saldría el {fmtYmd(pre.fechaEstimada)}</b> (estimado). La fecha final la confirma USPS al pedirla: el corte es a las 2:00 a. m. hora del Centro y domingos y feriados no hay servicio, así que no se puede garantizar el mismo día.</p>
+              </>
+            )}
+            <p style={note}>No la pidas también en Click-N-Ship.</p>
+            {err && <div role="alert" aria-live="assertive" style={{ color: '#DC2626', fontSize: 13, marginBottom: 8 }}>{err}</div>}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {!ex && <button type="button" data-testid="pickupGo" disabled={busy} onClick={() => go('hoy')}
+                style={{ ...PK_BTN, background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', opacity: busy ? .6 : 1 }}>{busy ? 'Pidiendo…' : 'Pedir recolección (próxima fecha disponible)'}</button>}
+              <button type="button" data-testid="pickupLlevo" disabled={busy} onClick={() => go('llevo')}
+                style={{ ...PK_BTN, background: '#F3EFF5', color: '#5B4A63', opacity: busy ? .6 : 1 }}>Lo llevo yo al correo</button>
+            </div>
+          </>
+        )}
+        {!n && <button type="button" onClick={onClose} style={{ ...PK_BTN, background: '#F3EFF5', color: '#5B4A63' }}>Cerrar</button>}
+      </div>
+    );
+  }
+  return <Sheet title="Recolección USPS" onClose={onClose} mobile={mobile} testid="pickupDlg" maxWidth={480}>{body}</Sheet>;
+}
+
+// Línea discreta en la tarjeta del pedido con la gestión de entrega registrada (recogida o "lo llevo yo").
+function EntregaLine({ order, onUndo }) {
+  const e = order.entrega;
+  const [busy, setBusy] = React.useState(false);
+  if (!e || typeof e !== 'object') return null;
+  const text = e.tipo === 'llevo'
+    ? `Lo llevas tú · ${fmtYmd(e.fecha, true)}`
+    : `Recogida: ${fmtYmd(e.fecha, true)}${e.confirmacion ? ' · conf. #' + e.confirmacion : ''}${e.ubicacion ? ' · ' + pickupLocLabel(e.ubicacion) : ''}`;
   return (
-    <div>
-      <button type="button" onClick={request} disabled={busy} data-testid="pickupBtn"
-        style={asItem ? { ...SHEET_ITEM, opacity: busy ? .7 : 1 } : { padding: '10px 20px', background: '#F3EFF5', color: '#5B4A63', borderRadius: 99, fontWeight: 700, fontSize: 13, border: 'none', cursor: busy ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
-        {asItem && <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>}
-        <span style={{ flex: asItem ? 1 : undefined }}>{busy ? 'Pidiendo…' : 'Pedir recolección de hoy'}{asItem && <span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>El cartero pasa y se lleva los paquetes con tracking de hoy</span>}</span>
-      </button>
-      {msg && (
-        <div role={msg.ok ? 'status' : 'alert'} aria-live={msg.ok ? 'polite' : 'assertive'}
-          style={{ marginTop: 8, fontSize: 12, color: msg.ok ? '#166534' : '#DC2626', maxWidth: asItem ? 'none' : 260 }}>
-          {msg.text}
-        </div>
-      )}
+    <div data-testid="entregaLine" style={{ marginTop: 6, fontSize: 11, color: '#5B4A63', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+      <span style={{ background: '#F3EFF5', borderRadius: 99, padding: '3px 10px', fontWeight: 700 }}>{text}</span>
+      {onUndo && <button type="button" data-testid="entregaUndo" disabled={busy} onClick={async () => { setBusy(true); try { await onUndo(order); } finally { setBusy(false); } }}
+        style={{ minHeight: 44, padding: '0 12px', fontSize: 12, fontWeight: 700, background: 'transparent', color: '#7A6880', border: 'none', textDecoration: 'underline', cursor: busy ? 'default' : 'pointer' }}>
+        {busy ? 'Quitando…' : 'Deshacer marca'}
+      </button>}
     </div>
   );
 }
@@ -3848,8 +3932,9 @@ const ClickNShipTools = React.forwardRef(function ClickNShipTools({ token, uspsD
 
 // Wave 2: los botones secundarios de USPS (exportar a Click-N-Ship, importar trackings, recolección)
 // pasan a un solo botón "Envíos ⋯" en la cabecera de Pedidos (antes ocupaban >500 px a 390 px).
-function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile }) {
+function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, onRefresh }) {
   const [open, setOpen] = React.useState(false);
+  const [pickup, setPickup] = React.useState(false);
   return (
     <div>
       <button type="button" data-testid="shipMenuBtn" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}
@@ -3868,10 +3953,14 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile }
               <span aria-hidden="true" style={SHEET_GLYPH}>↑</span>
               <span style={{ flex: 1 }}>Importar trackings<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>El CSV que baja Click-N-Ship; los marca Enviado</span></span>
             </button>
-            <PickupTodayButton token={token} asItem />
+            <button type="button" data-testid="pickupBtn" style={SHEET_ITEM} onClick={() => { setOpen(false); setPickup(true); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>
+              <span style={{ flex: 1 }}>Recolección o entrega<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Que el cartero pase por los paquetes, o los llevas tú</span></span>
+            </button>
           </div>
         </Sheet>
       )}
+      {pickup && <PickupDialog token={token} mobile={mobile} onClose={() => setPickup(false)} onRefresh={onRefresh} />}
     </div>
   );
 }
@@ -6626,7 +6715,7 @@ function autoDeliveredText(o) {
 const SvgCamera = () => <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg>;
 const SvgChat = () => <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" /></svg>;
 
-function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport, onEnvioQuote }) {
+function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onEntregaUndo, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport, onEnvioQuote }) {
   const open = onToggle ? !!expanded : true;
   // Envío por cotizar (wave 2): pedidos a Colombia/Perú/México/otros nacen con envío $0; al
   // cotizarlo por WhatsApp se anota acá y el Worker lo suma al total.
@@ -7196,6 +7285,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             </a>
           );
         })()}
+        <EntregaLine order={order} onUndo={onEntregaUndo} />
         <UspsNotifyStatus order={order} token={token} />
       </div>
       {showLabelModal && (
@@ -13746,6 +13836,9 @@ function App() {
             onTrackingChange: (ord, tracking) => updateOrderRemote(ord, { tracking }),
             onCarrierChange: (ord, carrier) => updateOrderRemote(ord, { carrier }),
             onClienteUpdate: (ord, updates) => updateOrderRemote(ord, { cliente: updates }),
+            onEntregaUndo: ord => apiCall('order/entrega-undo', { token: session.token, id: ord.id, baseUpdatedAt: ord.updatedAt || null })
+              .then(res => { if (res && res.order) replaceOrder(res.order); })
+              .catch(e => { if (e && e.status === 409 && e.data && e.data.order) { replaceOrder(e.data.order); noteOrder(ord.id, 'Este pedido cambió en otro teléfono. Ya ves cómo quedó.'); } else if (e && e.status === 401) sessionExpired(); else setSyncMsg('No se pudo quitar la marca: ' + (e && e.message || 'error de red')); }),
             onLabelGenerated: (ord, data) => { setOrders(prev => prev.map(x => x.id === ord.id ? { ...x, tracking: data.tracking, carrier: 'USPS', labelBase64: data.labelBase64, labelStored: true } : x)); },
             expanded: openOrders.has(o.id), onToggle: toggleOrderOpen, onCnsExport: exportCns,
             onEnvioQuote: (ord, n) => sendOrderOp(ord, { patch: { envioCotizado: n } }).catch(() => {}),
@@ -13764,7 +13857,7 @@ function App() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: 18, color: '#1A1118' }}>Pedidos</div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-                  <ShippingMenu token={session.token} orders={liveOrders} cnsRef={cnsRef} mobile={isMobile} uspsDefault={shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage}
+                  <ShippingMenu token={session.token} orders={liveOrders} onRefresh={() => loadData(true)} cnsRef={cnsRef} mobile={isMobile} uspsDefault={shipping.uspsDefaultPackage || DEFAULT_SHIPPING.uspsDefaultPackage}
                     onImported={(ord, tracking, markSent) => {
                       const missing = loversMissingPieces(ord);
                       const patch = { tracking, carrier: 'USPS', ...(markSent && !missing && ord.estado !== 'Entregado' ? { estado: 'Enviado' } : {}) };
