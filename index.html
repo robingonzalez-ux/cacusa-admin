@@ -3393,6 +3393,8 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
   const [rate, setRate] = React.useState(null);
   const [copied, setCopied] = React.useState(false);
   const [rateBusy, setRateBusy] = React.useState(false);
+  const [payCheck, setPayCheck] = React.useState(null);
+  const [payBusy, setPayBusy] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const c = order.cliente || {};
   const checkRate = async () => {
@@ -3406,6 +3408,14 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
     } finally {
       setRateBusy(false);
     }
+  };
+  // 7 dic: prueba GRATIS de la cuenta pagadora (EPS del worker): pide a USPS autorización de pago en
+  // producción y NO crea ninguna guía ni cobra. Sirve para saber si la EPS configurada puede comprar etiquetas.
+  const checkPay = async () => {
+    setPayBusy(true); setPayCheck(null);
+    try { setPayCheck(await apiCall('usps/prod-payment-check', { token })); }
+    catch (e) { setPayCheck({ ok: false, paso: 'panel', error: (e && e.message) || 'No se pudo probar.' }); }
+    finally { setPayBusy(false); }
   };
   // Guía REAL: siempre pide confirmación con el precio cotizado (si se cotizó antes).
   const generate = async () => {
@@ -3527,6 +3537,19 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess }) {
           {rateBusy ? 'Cotizando…' : 'Cotizar precio'}
         </button>
       </div>
+      <button type="button" onClick={checkPay} disabled={busy || rateBusy || payBusy} data-testid="uspsPayCheck"
+        style={{ width: '100%', minHeight: 44, padding: '10px', background: '#EEF4FB', color: '#1E3A5F', border: 'none', borderRadius: 99, fontWeight: 700, fontSize: 13, marginBottom: 8, cursor: (busy || rateBusy || payBusy) ? 'default' : 'pointer', opacity: payBusy ? .7 : 1 }}>
+        {payBusy ? 'Probando…' : 'Probar pago con la EPS (gratis, no compra)'}
+      </button>
+      {payCheck && (
+        <div role="status" aria-live="polite" data-testid="uspsPayResult"
+          style={{ fontSize: 12, lineHeight: 1.5, borderRadius: 10, padding: '8px 12px', marginBottom: 8, overflowWrap: 'anywhere',
+            background: payCheck.ok ? '#ECFDF5' : '#FEF2F2', color: payCheck.ok ? '#166534' : '#B91C1C' }}>
+          {payCheck.ok
+            ? `✓ USPS autorizó el pago con la cuenta EPS ${payCheck.eps || ''}. No se cobró nada.`
+            : `✕ USPS no autorizó el pago${payCheck.paso ? ' (paso: ' + payCheck.paso + (payCheck.status ? ', error ' + payCheck.status : '') + ')' : ''}. ${String(payCheck.error || '').slice(0, 300)}`}
+        </div>
+      )}
       <button type="button" onClick={generate} disabled={busy || rateBusy}
         style={{ width: '100%', padding: '10px', background: 'white', color: '#B91C1C', border: '1.5px solid #B91C1C', borderRadius: 99, fontWeight: 700, fontSize: 13, cursor: (busy || rateBusy) ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
         {busy ? 'Generando…' : 'Generar guía real (cobra)'}
