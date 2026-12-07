@@ -3617,7 +3617,7 @@ function PickupTodayButton({ token, asItem }) {
       // pickup-3: solo los pedidos del panel (tienda web + manuales); la cantidad no se edita.
       if (!pre.detected) { setMsg({ ok: false, text: 'No hay pedidos de hoy con tracking de USPS en el panel. Pega el tracking en los pedidos primero.' }); return; }
       const n = pre.detected;
-      if (!window.confirm(`Pedir recolección USPS de ${n} paquete${n !== 1 ? 's' : ''} (el cartero toca la puerta y se los lleva):\n\n• ${(pre.clientas || []).join('\n• ')}\n\nNo la pidas también en Click-N-Ship.`)) return;
+      if (!window.confirm(`Pedir recolección USPS de ${n} paquete${n !== 1 ? 's' : ''} (el cartero toca la puerta y se los lleva):\n\n• ${(pre.clientas || []).join('\n• ')}\n\nDirección donde pasará el cartero: ${pre.desde || '(no disponible: actualiza el Worker)'}\n\nSi no es la dirección correcta, cancela.\n\nNo la pidas también en Click-N-Ship.`)) return;
       const data = await apiCall('usps/schedule-pickup', { token });
       setMsg({
         ok: true,
