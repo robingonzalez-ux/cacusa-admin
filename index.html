@@ -6900,6 +6900,33 @@ function autoDeliveredText(o) {
 const SvgCamera = () => <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></svg>;
 const SvgChat = () => <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" /></svg>;
 
+// Envío internacional pagado con tarjeta (7 dic): lo que Robin necesita para hacer la guía a mano
+// en Click-N-Ship — país, servicio que se cotizó, envío cobrado (estimado) y paquete estimado.
+// Lo arma cacusa-square con la cotización de USPS del servidor (order.envioIntl).
+function intlCountryName(cc) {
+  try { return new Intl.DisplayNames(['es'], { type: 'region' }).of(cc) || cc; } catch (_) { return cc; }
+}
+function EnvioIntlBox({ order }) {
+  const ei = order.envioIntl || {};
+  const cc = String(ei.pais || (order.cliente && order.cliente.pais) || '').toUpperCase();
+  const m = Array.isArray(ei.medidasIn) ? ei.medidasIn : [];
+  const row = (label, val, testid) => (
+    <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between' }}>
+      <span style={{ color: '#5B4A63' }}>{label}</span><strong data-testid={testid} style={{ textAlign: 'right' }}>{val}</strong>
+    </div>
+  );
+  return (
+    <div data-testid="envioIntl" role="group" aria-label="Envío internacional" style={{ borderTop: '1px solid #EDE8EA', marginTop: 6, paddingTop: 6, fontSize: 12, display: 'grid', gap: 3 }}>
+      <div style={{ fontWeight: 800, color: '#075985' }}>Envío internacional (USPS)</div>
+      {row('País', cc ? intlCountryName(cc) + ' (' + cc + ')' : '—', 'envioIntlPais')}
+      {row('Servicio cotizado', ei.servicio || '—', 'envioIntlServicio')}
+      {row('Envío cobrado', fmtUsd(Number(order.envio) || 0) + ' (estimado)', 'envioIntlCobrado')}
+      {(ei.pesoOz > 0) && row('Paquete estimado', ei.pesoOz + ' oz' + (m.length === 3 && m[0] ? ' · ' + m.join(' × ') + ' in' : ''), 'envioIntlPaquete')}
+      <div style={{ color: '#7A6880', fontStyle: 'italic' }}>La guía se hace a mano en Click-N-Ship con este servicio; el peso real puede cambiar el precio.</div>
+    </div>
+  );
+}
+
 function OrderCard({ order, token, uspsDefault, products, categories, stock, onStockRefresh, onStatusChange, onArchive, onRestore, onPagoChange, notice, onTrackingChange, onCarrierChange, onClienteUpdate, onAddrCheck, onEntregaUndo, onCancelPickup, onLabelGenerated, onProductsChange, onPrintSlip, orders = [], expanded, onToggle, onCnsExport, onEnvioQuote }) {
   const open = onToggle ? !!expanded : true;
   // Envío por cotizar (wave 2): pedidos a Colombia/Perú/México/otros nacen con envío $0; al
@@ -7131,6 +7158,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
             <span data-testid="stateChip" style={{ background: STATE_COLORS[estado] || '#E8508A', color: 'white', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>{estado}</span>
             <span data-testid="pagoChip" style={{ background: chip.bg, color: chip.fg, fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>{chip.t}</span>
+            {order.envioIntl && <span data-testid="envioIntlChip" style={{ background: '#E0F2FE', color: '#075985', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>Internacional · {order.envioIntl.pais || (order.cliente && order.cliente.pais) || ''}</span>}
             {order.envioPorCotizar && <span data-testid="envioCotizarChip" style={{ background: '#FFEDD5', color: '#9A3412', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>Envío por cotizar</span>}
             {autoTxt && <span data-testid="autoDeliveredChip" style={{ background: '#DCFCE7', color: '#166534', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>✓ Automático (USPS)</span>}
             {archived && <span style={{ background: '#F3EFF5', color: '#5B4A63', fontSize: 11, fontWeight: 800, padding: '2px 9px', borderRadius: 99 }}>Archivado</span>}
@@ -7328,6 +7356,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             )}
           </div>
         )}
+        {order.envioIntl && <EnvioIntlBox order={order} />}
         <div style={{ borderTop: '1px solid #EDE8EA', marginTop: 6, paddingTop: 6, display: 'flex', justifyContent: 'space-between', fontWeight: 800, fontSize: 14, color: '#1A1118' }}>
           <span>Total{order.envioPorCotizar ? ' (sin envío)' : ''}</span><span style={{ color: '#E8508A' }}>${order.total}</span>
         </div>
