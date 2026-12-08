@@ -3529,6 +3529,8 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess, onAddrC
   const [rateBusy, setRateBusy] = React.useState(false);
   const [payCheck, setPayCheck] = React.useState(null);
   const [payBusy, setPayBusy] = React.useState(false);
+  const [ui, setUi] = React.useState(null);
+  const [uiBusy, setUiBusy] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [addrMsg, setAddrMsg] = React.useState(null);   // error al verificar la dirección (no bloquea)
   const [addrView, setAddrView] = React.useState(null); // verificación hecha al apretar "Generar"
@@ -3553,6 +3555,13 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess, onAddrC
     try { setPayCheck(await apiCall('usps/prod-payment-check', { token })); }
     catch (e) { setPayCheck({ ok: false, paso: 'panel', error: (e && e.message) || 'No se pudo probar.' }); }
     finally { setPayBusy(false); }
+  };
+  // 8 dic: UserInfo de USPS (cuentas EPS y MIDs que USPS ve para la app). Solo lectura, solo al apretar.
+  const checkUserinfo = async () => {
+    setUiBusy(true); setUi(null);
+    try { setUi(await apiCall('usps/userinfo', { token })); }
+    catch (e) { setUi({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
+    finally { setUiBusy(false); }
   };
   // Guía REAL: siempre pide confirmación con el precio cotizado (si se cotizó antes).
   const generate = async () => {
@@ -3714,6 +3723,27 @@ function UspsLabelModal({ order, token, uspsDefault, onClose, onSuccess, onAddrC
             : `✕ USPS no autorizó el pago${payCheck.paso ? ' (paso: ' + payCheck.paso + (payCheck.status ? ', error ' + payCheck.status : '') + ')' : ''}. ${String(payCheck.error || '').slice(0, 300)}`}
         </div>
       )}
+      <button type="button" onClick={checkUserinfo} disabled={busy || uiBusy} data-testid="uspsUserinfo"
+        style={{ width: '100%', minHeight: 44, padding: '10px', background: '#EEF4FB', color: '#1E3A5F', border: 'none', borderRadius: 99, fontWeight: 700, fontSize: 13, marginBottom: 8, cursor: (busy || uiBusy) ? 'default' : 'pointer', opacity: uiBusy ? .7 : 1 }}>
+        {uiBusy ? 'Consultando…' : 'Ver cuentas EPS y MIDs en USPS'}
+      </button>
+      {ui && (
+        <div role="status" aria-live="polite" data-testid="uspsUserinfoResult"
+          style={{ fontSize: 12, lineHeight: 1.5, borderRadius: 10, padding: '8px 12px', marginBottom: 8, overflowWrap: 'anywhere',
+            background: ui.ok ? '#F0F7FF' : '#FEF2F2', color: ui.ok ? '#1E3A5F' : '#B91C1C' }}>
+          {ui.ok ? (
+            <>
+              <div><strong>Cuentas EPS:</strong> {ui.cuentasEps || 'ninguna'} {ui.coincide && (ui.coincide.eps ? '✓ incluye la del Worker' : '✕ no incluye la del Worker')}</div>
+              {(ui.mailOwners || []).length ? ui.mailOwners.map((m, i) => (
+                <div key={i}><strong>CRID {m.crid}:</strong> MIDs {m.mids || '—'}</div>
+              )) : <div><strong>MIDs:</strong> ninguno</div>}
+              {ui.coincide && <div>{ui.coincide.crid ? '✓' : '✕'} CRID del Worker · {ui.coincide.mid ? '✓' : '✕'} MID del Worker</div>}
+              {(ui.permisos || []).length > 0 && <div><strong>Permisos:</strong> {ui.permisos.map(p => p.numero + (p.zip ? ' (' + p.zip + ')' : '')).join(', ')}</div>}
+              <div style={{ color: '#5B6B7F' }}>Solo lectura; no se compró nada.</div>
+            </>
+          ) : `✕ USPS no respondió los datos de la cuenta. ${String(ui.error || '').slice(0, 300)}`}
+        </div>
+      )}
       <button type="button" onClick={generate} disabled={busy || rateBusy}
         style={{ width: '100%', padding: '10px', background: 'white', color: '#B91C1C', border: '1.5px solid #B91C1C', borderRadius: 99, fontWeight: 700, fontSize: 13, cursor: (busy || rateBusy) ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
         {busy ? 'Generando…' : 'Generar guía real (cobra)'}
@@ -3757,6 +3787,108 @@ function UspsNotifyStatus({ order, token }) {
         </button>
       )}
     </div>
+  );
+}
+
+// Ajustes de USPS (8 dic, Adjustments 3.0): cobros extra o reembolsos que USPS aplicó a una guía
+// comprada por la API del panel (labelGeneratedAt). Las de Click-N-Ship no tienen ajustes por API.
+// Solo al apretar: el Worker consulta CENSUS, DUPLICATES y UNMANIFESTED (3 llamadas). Nada automático.
+const USPS_ADJ_TIPOS = { CENSUS: 'Medición (peso/medidas/zona)', DUPLICATES: 'Etiqueta usada más de una vez', UNMANIFESTED: 'Paquete sin manifiesto' };
+const USPS_ADJ_CAUSAS = { WEIGHT: 'peso', DIMENSIONAL: 'medidas', PACKAGING: 'empaque', ZONE: 'zona', MISSHIPPED: 'mal enviado', DESTINATION_ENTRY: 'entrada en destino', USED_REFUNDED_LABEL: 'etiqueta ya reembolsada', HAZMAT: 'material peligroso', NONMAILABLE_DIMENSIONS: 'medidas no admitidas', NONMAILABLE_WEIGHT: 'peso no admitido' };
+const USPS_ADJ_ESTADO = { PENDING: 'pendiente', CHARGED: 'cobrado', REMOVED: 'anulado' };
+const USPS_ADJ_CAMPOS = { WEIGHT: 'Peso (lb)', DIM_WEIGHT: 'Peso dimensional (lb)', LENGTH: 'Largo (in)', WIDTH: 'Ancho (in)', HEIGHT: 'Alto (in)', ZONE: 'Zona', ORIGIN_ZIP_CODE: 'ZIP origen', DESTINATION_ZIP_CODE: 'ZIP destino', RATE_INDICATOR: 'Indicador de tarifa', MAIL_CLASS: 'Servicio', DESTINATION_ENTRY_FACILITY_TYPE: 'Entrada en destino' };
+function UspsAdjustments({ order, token }) {
+  const [busy, setBusy] = React.useState(false);
+  const [res, setRes] = React.useState(null);
+  if (!order.labelGeneratedAt || !String(order.tracking || '').trim()) return null;
+  const run = async () => {
+    setBusy(true); setRes(null);
+    try { setRes(await apiCall('order/usps-adjustments', { token, orderId: order.id })); }
+    catch (e) { setRes({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
+    finally { setBusy(false); }
+  };
+  const money = n => (n < 0 ? '-$' : '$') + Math.abs(Number(n) || 0).toFixed(2);
+  const items = res && res.ok ? (res.resultados || []).flatMap(r => (r.items || []).map(a => ({ ...a, tipo: a.tipo || r.tipo }))) : [];
+  return (
+    <div style={{ marginTop: 8 }}>
+      <button type="button" onClick={run} disabled={busy} data-testid="uspsAdjBtn"
+        style={{ width: '100%', minHeight: 44, padding: '8px', background: '#F3EFF5', color: '#5B4A63', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: busy ? 'default' : 'pointer', opacity: busy ? .7 : 1 }}>
+        {busy ? 'Consultando USPS…' : 'Revisar ajustes de USPS'}
+      </button>
+      {res && (
+        <div role="status" aria-live="polite" data-testid="uspsAdjResult"
+          style={{ marginTop: 6, fontSize: 12, lineHeight: 1.5, borderRadius: 8, padding: '8px 10px', overflowWrap: 'anywhere',
+            background: !res.ok ? '#FEF2F2' : !res.hayAjuste ? '#ECFDF5' : '#FFF7ED', color: !res.ok ? '#B91C1C' : !res.hayAjuste ? '#166534' : '#7C2D12' }}>
+          {!res.ok ? `✕ ${String(res.error || '').slice(0, 300)}` : !res.hayAjuste ? '✓ Sin ajustes de USPS para esta guía.' : (
+            <>
+              <div><strong>{res.total < 0 ? `Cobro extra: ${money(res.total)}` : res.total > 0 ? `Reembolso: ${money(res.total)}` : 'Ajuste sin monto'}</strong></div>
+              {items.map((a, i) => (
+                <div key={i} style={{ marginTop: 6, paddingTop: 6, borderTop: i ? '1px solid #FED7AA' : 'none' }}>
+                  <div>{USPS_ADJ_TIPOS[a.tipo] || a.tipo}: {a.monto == null ? '—' : a.monto < 0 ? `cobro extra ${money(a.monto)}` : `reembolso ${money(a.monto)}`}{a.estado ? ` · ${USPS_ADJ_ESTADO[a.estado] || a.estado}` : ''}</div>
+                  {(a.causas || []).length > 0 && <div>Causas: {a.causas.map(c => USPS_ADJ_CAUSAS[c] || c).join(', ')}</div>}
+                  {(a.valores || []).map((v, j) => <div key={j}>{USPS_ADJ_CAMPOS[v.campo] || v.campo}: declarado {v.declarado || '—'} · medido {v.medido || '—'}</div>)}
+                  {a.totalFranqueo && <div>Franqueo: declarado {a.totalFranqueo.claimed != null ? money(a.totalFranqueo.claimed) : '—'} · medido {a.totalFranqueo.assessed != null ? money(a.totalFranqueo.assessed) : '—'}</div>}
+                </div>
+              ))}
+            </>
+          )}
+          {res.ok && res.errores > 0 && <div style={{ color: '#B91C1C', marginTop: 4 }}>{res.errores} de 3 consultas fallaron; vuelve a intentar más tarde.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Avisos de USPS por suscripción (8 dic): estado de las suscripciones de tracking (webhook que pasa
+// los pedidos a "Entregado" apenas USPS registra la entrega) y reactivarlas si USPS las suspendió.
+function UspsSubsDialog({ token, mobile, onClose }) {
+  const [st, setSt] = React.useState(null);
+  const [busy, setBusy] = React.useState('');
+  const load = async (action) => {
+    setBusy(action);
+    try { setSt(await apiCall('usps/tracking-subs', { token, action })); }
+    catch (e) { setSt({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
+    finally { setBusy(''); }
+  };
+  React.useEffect(() => { load('status'); }, []);
+  const s = st && st.stats ? st.stats : {};
+  const when = iso => { try { return new Date(iso).toLocaleString('es', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); } catch (_) { return iso; } };
+  const recent = s.lastEventAt && (Date.now() - new Date(s.lastEventAt).getTime()) < 7 * 86400000;
+  return (
+    <Sheet title="Avisos de USPS: estado" onClose={onClose} mobile={mobile} testid="uspsSubs" maxWidth={440}>
+      <div role="status" aria-live="polite" data-testid="uspsSubsBody" style={{ fontSize: 13, lineHeight: 1.6, color: '#3D2E45' }}>
+        {!st && <div>Consultando USPS…</div>}
+        {st && !st.ok && <div style={{ color: '#B91C1C', overflowWrap: 'anywhere' }}>✕ USPS no respondió. {String(st.error || '').slice(0, 300)}</div>}
+        {st && st.ok && (
+          <>
+            <div><strong>{st.activas}</strong> activas · <strong>{st.suspendidas}</strong> suspendidas{st.desactivadas ? ` · ${st.desactivadas} desactivadas` : ''}</div>
+            {st.suspendidas > 0 && <div style={{ color: '#B91C1C' }}>USPS suspendió avisos (no pudo entregarlos 24 h). Mientras tanto, el cron diario sigue marcando las entregas.</div>}
+            {st.reactivadas != null && <div style={{ color: '#166534' }}>✓ Reactivadas: {st.reactivadas}{st.quedan ? ` · quedan ${st.quedan} (vuelve a tocar)` : ''}</div>}
+            {(st.resultados || []).filter(r => !r.ok).map((r, i) => <div key={i} style={{ color: '#B91C1C', overflowWrap: 'anywhere' }}>✕ {r.error}</div>)}
+          </>
+        )}
+        {st && (
+          <div style={{ marginTop: 8, color: '#5B4A63' }}>
+            <div>{s.lastEventAt ? `${recent ? '✓' : '◇'} Último aviso de USPS: ${when(s.lastEventAt)}${s.lastEventStatus ? ' (' + s.lastEventStatus + ')' : ''}` : '◇ Todavía no llegó ningún aviso de USPS.'}</div>
+            <div>Avisos recibidos: {s.events || 0} · pedidos marcados Entregado: {s.delivered || 0}</div>
+            {(s.badHmac || s.malformed) ? <div>Ignorados (firma inválida o mal formados): {(s.badHmac || 0) + (s.malformed || 0)}</div> : null}
+            {st.adminEmail && <div style={{ fontSize: 12 }}>USPS manda alertas a {st.adminEmail}.</div>}
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+          <button type="button" onClick={() => load('status')} disabled={!!busy} data-testid="uspsSubsRefresh"
+            style={{ ...PK_BTN, flex: 1, width: 'auto', background: '#F3EFF5', color: '#5B4A63', opacity: busy === 'status' ? .7 : 1 }}>
+            {busy === 'status' ? 'Consultando…' : 'Actualizar'}
+          </button>
+          {st && st.ok && st.suspendidas > 0 && (
+            <button type="button" onClick={() => load('reactivate')} disabled={!!busy} data-testid="uspsSubsReactivate"
+              style={{ ...PK_BTN, flex: 1, width: 'auto', background: '#C0336E', color: 'white', opacity: busy === 'reactivate' ? .7 : 1 }}>
+              {busy === 'reactivate' ? 'Reactivando…' : 'Reactivar'}
+            </button>
+          )}
+        </div>
+      </div>
+    </Sheet>
   );
 }
 
@@ -4115,6 +4247,7 @@ const ClickNShipTools = React.forwardRef(function ClickNShipTools({ token, uspsD
 function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, onRefresh }) {
   const [open, setOpen] = React.useState(false);
   const [pickup, setPickup] = React.useState(false);
+  const [subs, setSubs] = React.useState(false);
   return (
     <div>
       <button type="button" data-testid="shipMenuBtn" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}
@@ -4137,10 +4270,15 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, 
               <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>
               <span style={{ flex: 1 }}>Recolección o entrega<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Que el cartero pase por los paquetes, o los llevas tú</span></span>
             </button>
+            <button type="button" data-testid="shipMenuSubs" style={SHEET_ITEM} onClick={() => { setOpen(false); setSubs(true); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>✓</span>
+              <span style={{ flex: 1 }}>Avisos de USPS: estado<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Entregas que USPS avisa solas; reactivar si se suspendieron</span></span>
+            </button>
           </div>
         </Sheet>
       )}
       {pickup && <PickupDialog token={token} mobile={mobile} onClose={() => setPickup(false)} onRefresh={onRefresh} />}
+      {subs && <UspsSubsDialog token={token} mobile={mobile} onClose={() => setSubs(false)} />}
     </div>
   );
 }
@@ -7504,6 +7642,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
         })()}
         <EntregaLine order={order} onUndo={onEntregaUndo} onCancelPickup={onCancelPickup} />
         <UspsNotifyStatus order={order} token={token} />
+        <UspsAdjustments order={order} token={token} />
       </div>
       {showLabelModal && (
         <UspsLabelModal
