@@ -3892,6 +3892,40 @@ function UspsSubsDialog({ token, mobile, onClose }) {
   );
 }
 
+// Diagnóstico del envío internacional (8 dic): consulta USPS sin caché y muestra el estado, el error
+// crudo y las opciones; sirve para saber por qué el checkout no pudo cotizar (permiso, campo o país).
+function IntlTestDialog({ token, mobile, onClose }) {
+  const [cc, setCc] = React.useState('MX');
+  const [st, setSt] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const run = async () => {
+    setBusy(true); setSt(null);
+    try { setSt(await apiCall('usps/intl-test', { token, country: cc })); }
+    catch (e) { setSt({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Sheet title="Probar envío internacional" onClose={onClose} mobile={mobile} testid="intlTest" maxWidth={440}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <label htmlFor="intlTestCc" style={{ fontSize: 13, fontWeight: 700, color: '#3D2E45' }}>País</label>
+        <select id="intlTestCc" value={cc} onChange={e => setCc(e.target.value)} style={{ minHeight: 44, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 14 }}>
+          {[['MX', 'México'], ['CO', 'Colombia'], ['PE', 'Perú'], ['ES', 'España'], ['CA', 'Canadá']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+        <button type="button" onClick={run} disabled={busy} data-testid="intlTestRun" style={{ ...PK_BTN, flex: 1, width: 'auto', background: '#C0336E', color: 'white', opacity: busy ? .7 : 1 }}>{busy ? 'Consultando…' : 'Probar'}</button>
+      </div>
+      {st && (
+        <div role="status" aria-live="polite" data-testid="intlTestOut" style={{ marginTop: 10, fontSize: 12.5, lineHeight: 1.55, color: st.ok ? '#166534' : '#B91C1C', overflowWrap: 'anywhere' }}>
+          {st.ok
+            ? <div>✓ USPS cotizó: {st.elegido.servicio} · ${st.elegido.precio}</div>
+            : <div>✕ No cotizó{st.status ? ` (USPS respondió ${st.status})` : ''}. {st.error || ''}</div>}
+          {Array.isArray(st.opciones) && st.opciones.length > 0 && <div style={{ color: '#3D2E45' }}>Opciones: {st.opciones.map(o => `${o.servicio} $${o.precio}`).join(' · ')}</div>}
+          {st.respuesta && <pre style={{ whiteSpace: 'pre-wrap', background: '#FEF2F2', padding: 8, borderRadius: 8, maxHeight: 200, overflowY: 'auto', fontSize: 11 }}>{st.respuesta}</pre>}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
 // Recolección USPS (8 dic): Robin elige entre pedir la recolección (USPS asigna la PRÓXIMA fecha
 // disponible; el panel muestra antes la fecha estimada y después la que USPS confirmó) o llevarlo
 // él al correo. Cada pedido incluido queda marcado (`entrega`) para no volver a entrar en otra lista.
@@ -4248,6 +4282,7 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, 
   const [open, setOpen] = React.useState(false);
   const [pickup, setPickup] = React.useState(false);
   const [subs, setSubs] = React.useState(false);
+  const [intlTest, setIntlTest] = React.useState(false);
   return (
     <div>
       <button type="button" data-testid="shipMenuBtn" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}
@@ -4274,11 +4309,16 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, 
               <span aria-hidden="true" style={SHEET_GLYPH}>✓</span>
               <span style={{ flex: 1 }}>Avisos de USPS: estado<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Entregas que USPS avisa solas; reactivar si se suspendieron</span></span>
             </button>
+            <button type="button" data-testid="shipMenuIntlTest" style={SHEET_ITEM} onClick={() => { setOpen(false); setIntlTest(true); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>
+              <span style={{ flex: 1 }}>Probar envío internacional<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Diagnóstico: por qué el checkout no cotiza un país</span></span>
+            </button>
           </div>
         </Sheet>
       )}
       {pickup && <PickupDialog token={token} mobile={mobile} onClose={() => setPickup(false)} onRefresh={onRefresh} />}
       {subs && <UspsSubsDialog token={token} mobile={mobile} onClose={() => setSubs(false)} />}
+      {intlTest && <IntlTestDialog token={token} mobile={mobile} onClose={() => setIntlTest(false)} />}
     </div>
   );
 }
