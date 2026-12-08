@@ -3920,6 +3920,12 @@ function IntlTestDialog({ token, mobile, onClose }) {
             : <div>✕ No cotizó{st.status ? ` (USPS respondió ${st.status})` : ''}. {st.error || ''}</div>}
           {Array.isArray(st.opciones) && st.opciones.length > 0 && <div style={{ color: '#3D2E45' }}>Opciones: {st.opciones.map(o => `${o.servicio} $${o.precio}`).join(' · ')}</div>}
           {st.respuesta && <pre style={{ whiteSpace: 'pre-wrap', background: '#FEF2F2', padding: 8, borderRadius: 8, maxHeight: 200, overflowY: 'auto', fontSize: 11 }}>{st.respuesta}</pre>}
+          {Array.isArray(st.resumen) && st.resumen.length > 0 && (
+            <details style={{ marginTop: 6, color: '#3D2E45' }}>
+              <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Lo que devolvió USPS ({st.resumen.length})</summary>
+              <pre data-testid="intlTestSummary" style={{ whiteSpace: 'pre-wrap', background: '#F7F3F8', padding: 8, borderRadius: 8, maxHeight: 220, overflowY: 'auto', fontSize: 11 }}>{st.resumen.join('\n')}</pre>
+            </details>
+          )}
         </div>
       )}
     </Sheet>
