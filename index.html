@@ -3894,6 +3894,13 @@ function UspsSubsDialog({ token, mobile, onClose }) {
 
 // Diagnóstico del envío internacional (8 dic): consulta USPS sin caché y muestra el estado, el error
 // crudo y las opciones; sirve para saber por qué el checkout no pudo cotizar (permiso, campo o país).
+// Todos los países a los que la tienda ofrece envío internacional (misma lista INTL_ISO de
+// ui_kits/store/app.js, ya sin EE.UU./territorios, Ecuador ni países con sanción de EE.UU.).
+const INTL_TEST_COUNTRIES = (() => {
+  const iso = 'AD AE AF AG AI AL AM AO AR AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BW BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CV CW CX CY CZ DE DJ DK DM DO DZ EE EG EH ER ES ET FI FJ FK FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GT GW GY HK HN HR HT HU ID IE IL IM IN IQ IS IT JE JM JO JP KE KG KH KI KM KN KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MK ML MM MN MO MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PT PY QA RE RO RS RW SA SB SC SD SE SG SH SI SK SL SM SN SO SR SS ST SV SX SZ TC TD TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UY UZ VA VC VE VG VN VU WF WS YE YT ZA ZM ZW'.split(' ');
+  let dn = null; try { dn = new Intl.DisplayNames(['es'], { type: 'region' }); } catch (_) {}
+  return iso.map(c => [c, (dn && dn.of(c)) || c]).sort((a, b) => a[1].localeCompare(b[1], 'es'));
+})();
 function IntlTestDialog({ token, mobile, onClose }) {
   const [cc, setCc] = React.useState('MX');
   const [st, setSt] = React.useState(null);
@@ -3909,7 +3916,7 @@ function IntlTestDialog({ token, mobile, onClose }) {
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <label htmlFor="intlTestCc" style={{ fontSize: 13, fontWeight: 700, color: '#3D2E45' }}>País</label>
         <select id="intlTestCc" value={cc} onChange={e => setCc(e.target.value)} style={{ minHeight: 44, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 14 }}>
-          {[['MX', 'México'], ['CO', 'Colombia'], ['PE', 'Perú'], ['ES', 'España'], ['CA', 'Canadá']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          {INTL_TEST_COUNTRIES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
         <button type="button" onClick={run} disabled={busy} data-testid="intlTestRun" style={{ ...PK_BTN, flex: 1, width: 'auto', background: '#C0336E', color: 'white', opacity: busy ? .7 : 1 }}>{busy ? 'Consultando…' : 'Probar'}</button>
       </div>
