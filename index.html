@@ -4450,6 +4450,22 @@ function waLink(phoneDigits, text) {
     ? 'https://wa.me/' + num + '?text=' + encodeURIComponent(text)
     : 'https://web.whatsapp.com/send?phone=' + num + '&text=' + encodeURIComponent(text);
 }
+// 18 dic: en computadora, WhatsApp Web se abre SIEMPRE en la misma pestaña (nombre fijo). Antes cada
+// "Notificar" abría una pestaña nueva; si ya había otra de WhatsApp Web abierta, WhatsApp mostraba
+// "abierto en otra ventana" y, al tocar "Usar aquí", perdía el chat y el mensaje (caso real de Robin).
+// Reusar la pestaña evita las 2 sesiones a la vez. En el celular sigue wa.me (abre la app).
+const WA_TAB = 'cacusa-whatsapp';
+function openWaUrl(url, preWin) {
+  if (!url) return;
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  if (mobile) { if (preWin) { try { preWin.location.href = url; return; } catch (_) {} } window.open(url, '_blank', 'noopener'); return; }
+  // preWin (si viene) ya ES la pestaña WA_TAB, abierta dentro del clic; esto solo la lleva al chat.
+  // Sin "noopener" a propósito: si se corta el vínculo con la pestaña, Chrome ya no la encuentra por su
+  // nombre y abre otra cada vez (probado). Es web.whatsapp.com, el mismo sitio de siempre.
+  const w = window.open(url, WA_TAB);
+  if (w) { try { w.focus(); } catch (_) {} }
+  else window.location.href = url;
+}
 function orderFullName(c) {
   const n = String((c && c.nombre) || '').trim(), a = String((c && c.apellido) || '').trim();
   if (!a || n.toLowerCase().includes(a.toLowerCase())) return n;
@@ -7750,17 +7766,20 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             const tn = String(trackVal || '').replace(/\s+/g, '');
             const cu = String(carrierVal || '').trim().toUpperCase();
             const usps = !!tn && tn === String(order.tracking || '').replace(/\s+/g, '') && (cu === 'USPS' || (!cu && /^9\d{19,21}$/.test(tn)));
-            if (!usps || (estado !== 'Enviado' && estado !== 'Entregado')) return;
             e.preventDefault();
-            const w = window.open('', '_blank');
-            if (w) { try { w.opener = null; } catch (_) {} }
+            if (!usps || (estado !== 'Enviado' && estado !== 'Entregado')) { openWaUrl(waStatusUrl); return; }
+            // La pestaña se abre ya (dentro del clic) para que el navegador no la bloquee mientras se
+            // consulta USPS; en computadora es la misma pestaña fija de WhatsApp (si ya existe, no se toca).
+            const mobileWa = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+            const w = window.open('', mobileWa ? '_blank' : WA_TAB);
+            if (w && mobileWa) { try { w.opener = null; } catch (_) {} }
             let u = null;
             try {
               const d = await Promise.race([apiCall('order/usps-status', { token, orderId: order.id }), new Promise(r => setTimeout(() => r(null), 8000))]);
               if (d && d.ok) u = d;
             } catch (_) {}
             const url = waLink(waNum, buildOrderStatusMsg(order, { estado, tracking: trackVal, carrier: carrierVal, usps: u }));
-            if (w) w.location.href = url; else window.location.href = url;
+            openWaUrl(url, w);
           }}
           style={{ padding: '8px 12px', background: '#DCF8C6', color: '#128C7E', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 4 }}><SvgChat /> Notificar</a>}
         <button type="button" onClick={() => setMenuOpen(true)} aria-haspopup="dialog" aria-expanded={menuOpen} data-testid="orderMenu"
