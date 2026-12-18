@@ -4404,7 +4404,7 @@ function buildOrderStatusMsg(order, opts = {}) {
     };
     // 18 dic: con número de guía, el tracking y el link de USPS van en CUALQUIER estado (antes solo en
     // "Enviado": un "Notificar" con la guía ya comprada salía sin nada útil).
-    const st = ready ? '✨ Your order is *ready* and on its way to USPS!' + trackLine
+    const st = ready ? '✨ Your order is *ready* and its shipping label has been created!' + trackLine
       : (STATE_EN[estado] || 'Your order status: *' + estado + '*.') + (estado === 'Entregado' ? trackLine : '');
     const nl = order.numero ? '🧾 *Order #' + order.numero + '*\n' : '';
     return 'Hi ' + nombre + '! 🌸\n' + nl + st + '\n\nThank you for trusting *CACUSA by Taitus* 💕';
@@ -4417,7 +4417,7 @@ function buildOrderStatusMsg(order, opts = {}) {
     'Entregado':   '🎉 Tu pedido fue *entregado*. ¡Esperamos que lo ames!',
     'Cancelado':   'Tu pedido ha sido *cancelado*. Si tienes preguntas, escríbenos.',
   };
-  const stateMsg = ready ? '✨ ¡Tu pedido ya está *listo* y en camino a USPS!' + trackLine
+  const stateMsg = ready ? '✨ ¡Tu pedido ya está *listo* y su guía de envío ya fue generada!' + trackLine
     : (STATE_MSG[estado] || 'Tu pedido está en estado: *' + estado + '*.') + (estado === 'Entregado' ? trackLine : '');
   const numLine = order.numero ? '🧾 *Pedido #' + order.numero + '*\n' : '';
   return 'Hola ' + nombre + '! 🌸\n' + numLine + stateMsg + '\n\nGracias por confiar en *CACUSA by Taitus* 💕';
