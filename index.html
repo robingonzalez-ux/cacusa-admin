@@ -4403,24 +4403,28 @@ function buildOrderStatusMsg(order, opts = {}) {
   const trackLine = trackVal ? '\n📦 *Tracking*' + carrierLine + ': ' + trackVal + (isUsps ? uspsStatusLines(opts.usps, lang) : '') + uspsLink : (carrierVal ? (en ? '\n🚛 *Carrier:* ' : '\n🚛 *Transportista:* ') + carrierVal : '');
   if (en) {
     const STATE_EN = {
+      'Nuevo':       '🛍️ We *received* your order and we are reviewing it.',
       'Confirmado':  '✅ Your order has been *confirmed*. We are preparing everything with love.',
       'En proceso':  '🔨 Your order is *being made*. Every piece is handmade just for you.',
       'Enviado':     '🚚 Your order has been *shipped*! It will be in your hands soon.' + trackLine,
       'Entregado':   '🎉 Your order was *delivered*. We hope you love it!',
       'Cancelado':   'Your order has been *cancelled*. If you have any questions, message us.',
     };
-    const st = STATE_EN[estado] || 'Your order status: *' + estado + '*.';
+    // 18 dic: con número de guía, el tracking y el link de USPS van en CUALQUIER estado (antes solo en
+    // "Enviado": un "Notificar" con la guía ya comprada salía sin nada útil).
+    const st = (STATE_EN[estado] || 'Your order status: *' + estado + '*.') + (estado !== 'Enviado' && estado !== 'Cancelado' ? trackLine : '');
     const nl = order.numero ? '🧾 *Order #' + order.numero + '*\n' : '';
     return 'Hi ' + nombre + '! 🌸\n' + nl + st + '\n\nThank you for trusting *CACUSA by Taitus* 💕';
   }
   const STATE_MSG = {
+    'Nuevo':       '🛍️ *Recibimos* tu pedido y ya lo estamos revisando.',
     'Confirmado':  '✅ Tu pedido ha sido *confirmado*. Estamos preparando todo con mucho cariño.',
     'En proceso':  '🔨 Tu pedido está *en proceso de elaboración*. Cada pieza se hace a mano especialmente para ti.',
     'Enviado':     '🚚 ¡Tu pedido ya fue *enviado*! Pronto llegará a tus manos.' + trackLine,
     'Entregado':   '🎉 Tu pedido fue *entregado*. ¡Esperamos que lo ames!',
     'Cancelado':   'Tu pedido ha sido *cancelado*. Si tienes preguntas, escríbenos.',
   };
-  const stateMsg = STATE_MSG[estado] || 'Tu pedido está en estado: *' + estado + '*.';
+  const stateMsg = (STATE_MSG[estado] || 'Tu pedido está en estado: *' + estado + '*.') + (estado !== 'Enviado' && estado !== 'Cancelado' ? trackLine : '');
   const numLine = order.numero ? '🧾 *Pedido #' + order.numero + '*\n' : '';
   return 'Hola ' + nombre + '! 🌸\n' + numLine + stateMsg + '\n\nGracias por confiar en *CACUSA by Taitus* 💕';
 }
@@ -7767,7 +7771,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
             const cu = String(carrierVal || '').trim().toUpperCase();
             const usps = !!tn && tn === String(order.tracking || '').replace(/\s+/g, '') && (cu === 'USPS' || (!cu && /^9\d{19,21}$/.test(tn)));
             e.preventDefault();
-            if (!usps || (estado !== 'Enviado' && estado !== 'Entregado')) { openWaUrl(waStatusUrl); return; }
+            if (!usps || estado === 'Cancelado') { openWaUrl(waStatusUrl); return; }
             // La pestaña se abre ya (dentro del clic) para que el navegador no la bloquee mientras se
             // consulta USPS; en computadora es la misma pestaña fija de WhatsApp (si ya existe, no se toca).
             const mobileWa = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
