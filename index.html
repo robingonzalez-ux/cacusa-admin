@@ -4296,6 +4296,7 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, 
   const [pickup, setPickup] = React.useState(false);
   const [subs, setSubs] = React.useState(false);
   const [intlTest, setIntlTest] = React.useState(false);
+  const [waApp, setWaApp] = React.useState(() => waDesktopApp());
   return (
     <div>
       <button type="button" data-testid="shipMenuBtn" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}
@@ -4325,6 +4326,10 @@ function ShippingMenu({ token, orders, uspsDefault, onImported, cnsRef, mobile, 
             <button type="button" data-testid="shipMenuIntlTest" style={SHEET_ITEM} onClick={() => { setOpen(false); setIntlTest(true); }}>
               <span aria-hidden="true" style={SHEET_GLYPH}>◇</span>
               <span style={{ flex: 1 }}>Probar envío internacional<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>Diagnóstico: por qué el checkout no cotiza un país</span></span>
+            </button>
+            <button type="button" data-testid="shipMenuWaApp" role="switch" aria-checked={waApp} style={SHEET_ITEM} onClick={() => { const v = !waApp; setWaDesktopApp(v); setWaApp(v); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>{waApp ? '✓' : '○'}</span>
+              <span style={{ flex: 1 }}>Notificar con la app de WhatsApp: {waApp ? 'activado' : 'desactivado'}<span style={{ display: 'block', fontSize: 12, fontWeight: 500, color: '#7A6880' }}>En esta computadora abre la app de escritorio (misma ventana) en vez de WhatsApp Web</span></span>
             </button>
           </div>
         </Sheet>
@@ -4440,10 +4445,16 @@ function waPhone(order) {
   return d;
 }
 // Link de WhatsApp: en computadora abre WhatsApp Web directo; en el celular, la app (wa.me).
+// 18 dic: en computadora se puede elegir abrir la APP de WhatsApp de escritorio (whatsapp://) en vez de
+// WhatsApp Web: la app abre cada chat en la misma ventana. Se guarda por computadora (localStorage).
+const WA_MODE_KEY = 'cacusa_wa_desktop_app';
+function waDesktopApp() { try { return localStorage.getItem(WA_MODE_KEY) === '1'; } catch (_) { return false; } }
+function setWaDesktopApp(on) { try { if (on) localStorage.setItem(WA_MODE_KEY, '1'); else localStorage.removeItem(WA_MODE_KEY); } catch (_) {} }
 function waLink(phoneDigits, text) {
   const num = String(phoneDigits || '').replace(/[^0-9]/g, '');
   if (!num) return null;
   const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  if (!mobile && waDesktopApp()) return 'whatsapp://send?phone=' + num + '&text=' + encodeURIComponent(text);
   return mobile
     ? 'https://wa.me/' + num + '?text=' + encodeURIComponent(text)
     : 'https://web.whatsapp.com/send?phone=' + num + '&text=' + encodeURIComponent(text);
@@ -4455,6 +4466,8 @@ function waLink(phoneDigits, text) {
 const WA_TAB = 'cacusa-whatsapp';
 function openWaUrl(url, preWin) {
   if (!url) return;
+  // App de escritorio: el sistema abre WhatsApp; la página del panel no se mueve.
+  if (url.indexOf('whatsapp:') === 0) { window.location.href = url; return; }
   const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
   if (mobile) { if (preWin) { try { preWin.location.href = url; return; } catch (_) {} } window.open(url, '_blank', 'noopener'); return; }
   // preWin (si viene) ya ES la pestaña WA_TAB, abierta dentro del clic; esto solo la lleva al chat.
