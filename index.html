@@ -4377,18 +4377,6 @@ function orderLang(order) {
   if ((raw.startsWith('+') || raw.startsWith('00')) && EN_PHONE_PREFIXES.some(p => d.replace(/^00/, '').startsWith(p))) return 'en';
   return 'es';
 }
-function uspsStatusLines(u, lang = 'es') {
-  if (!u) return '';
-  const cat = String(u.statusCategory || '').trim().toLowerCase();
-  const en = lang === 'en';
-  const estado = en ? (u.statusCategory || u.status || '') : (USPS_CATEGORY_ES[cat] || u.statusCategory || u.status || '');
-  let fecha = '';
-  if (u.expectedDeliveryDate && cat !== 'delivered') {
-    const m = String(u.expectedDeliveryDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (m) fecha = new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString(en ? 'en-US' : 'es-EC', { weekday: 'long', day: 'numeric', month: 'long' });
-  }
-  return (estado ? (en ? '\n📍 *USPS status:* ' : '\n📍 *Estado en USPS:* ') + estado : '') + (fecha ? (en ? '\n🗓️ *Estimated delivery:* ' : '\n🗓️ *Entrega estimada:* ') + fecha : '');
-}
 function buildOrderStatusMsg(order, opts = {}) {
   const lang = opts.lang || orderLang(order);
   const en = lang === 'en';
@@ -4400,7 +4388,11 @@ function buildOrderStatusMsg(order, opts = {}) {
   const tn = trackVal.replace(/\s+/g, '');
   const isUsps = !!tn && (carrierVal.toUpperCase() === 'USPS' || (!carrierVal && /^9\d{19,21}$/.test(tn)));
   const uspsLink = isUsps ? (en ? '\n🔎 Track your package: ' : '\n🔎 Sigue tu paquete: ') + 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' + encodeURIComponent(tn) : '';
-  const trackLine = trackVal ? '\n📦 *Tracking*' + carrierLine + ': ' + trackVal + (isUsps ? uspsStatusLines(opts.usps, lang) : '') + uspsLink : (carrierVal ? (en ? '\n🚛 *Carrier:* ' : '\n🚛 *Transportista:* ') + carrierVal : '');
+  // 18 dic (Robin): sin "estado en USPS" ni fecha estimada — con el link directo la clienta lo ve ella misma.
+  const trackLine = trackVal ? '\n📦 *Tracking*' + carrierLine + ': ' + trackVal + uspsLink : (carrierVal ? (en ? '\n🚛 *Carrier:* ' : '\n🚛 *Transportista:* ') + carrierVal : '');
+  // Con guía ya comprada, un pedido todavía en Nuevo/Confirmado/En proceso está LISTO: se dice eso, no
+  // "lo estamos revisando" (2 mensajes que se contradecían).
+  const ready = !!trackVal && !['Enviado', 'Entregado', 'Cancelado'].includes(estado);
   if (en) {
     const STATE_EN = {
       'Nuevo':       '🛍️ We *received* your order and we are reviewing it.',
@@ -4412,7 +4404,8 @@ function buildOrderStatusMsg(order, opts = {}) {
     };
     // 18 dic: con número de guía, el tracking y el link de USPS van en CUALQUIER estado (antes solo en
     // "Enviado": un "Notificar" con la guía ya comprada salía sin nada útil).
-    const st = (STATE_EN[estado] || 'Your order status: *' + estado + '*.') + (estado !== 'Enviado' && estado !== 'Cancelado' ? trackLine : '');
+    const st = ready ? '✨ Your order is *ready* and on its way to USPS!' + trackLine
+      : (STATE_EN[estado] || 'Your order status: *' + estado + '*.') + (estado === 'Entregado' ? trackLine : '');
     const nl = order.numero ? '🧾 *Order #' + order.numero + '*\n' : '';
     return 'Hi ' + nombre + '! 🌸\n' + nl + st + '\n\nThank you for trusting *CACUSA by Taitus* 💕';
   }
@@ -4424,7 +4417,8 @@ function buildOrderStatusMsg(order, opts = {}) {
     'Entregado':   '🎉 Tu pedido fue *entregado*. ¡Esperamos que lo ames!',
     'Cancelado':   'Tu pedido ha sido *cancelado*. Si tienes preguntas, escríbenos.',
   };
-  const stateMsg = (STATE_MSG[estado] || 'Tu pedido está en estado: *' + estado + '*.') + (estado !== 'Enviado' && estado !== 'Cancelado' ? trackLine : '');
+  const stateMsg = ready ? '✨ ¡Tu pedido ya está *listo* y en camino a USPS!' + trackLine
+    : (STATE_MSG[estado] || 'Tu pedido está en estado: *' + estado + '*.') + (estado === 'Entregado' ? trackLine : '');
   const numLine = order.numero ? '🧾 *Pedido #' + order.numero + '*\n' : '';
   return 'Hola ' + nombre + '! 🌸\n' + numLine + stateMsg + '\n\nGracias por confiar en *CACUSA by Taitus* 💕';
 }
@@ -7764,27 +7758,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           );
         })()}
         {waStatusUrl && <a href={waStatusUrl} target="_blank" rel="noopener noreferrer" title="Notificar estado por WhatsApp"
-          onClick={async e => {
-            // 22 oct: con tracking de USPS (ya guardado), antes de abrir WhatsApp se consulta el estado
-            // real del paquete en USPS y se agrega al mensaje. Si USPS no responde, va el mensaje normal.
-            const tn = String(trackVal || '').replace(/\s+/g, '');
-            const cu = String(carrierVal || '').trim().toUpperCase();
-            const usps = !!tn && tn === String(order.tracking || '').replace(/\s+/g, '') && (cu === 'USPS' || (!cu && /^9\d{19,21}$/.test(tn)));
-            e.preventDefault();
-            if (!usps || estado === 'Cancelado') { openWaUrl(waStatusUrl); return; }
-            // La pestaña se abre ya (dentro del clic) para que el navegador no la bloquee mientras se
-            // consulta USPS; en computadora es la misma pestaña fija de WhatsApp (si ya existe, no se toca).
-            const mobileWa = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
-            const w = window.open('', mobileWa ? '_blank' : WA_TAB);
-            if (w && mobileWa) { try { w.opener = null; } catch (_) {} }
-            let u = null;
-            try {
-              const d = await Promise.race([apiCall('order/usps-status', { token, orderId: order.id }), new Promise(r => setTimeout(() => r(null), 8000))]);
-              if (d && d.ok) u = d;
-            } catch (_) {}
-            const url = waLink(waNum, buildOrderStatusMsg(order, { estado, tracking: trackVal, carrier: carrierVal, usps: u }));
-            openWaUrl(url, w);
-          }}
+          onClick={e => { e.preventDefault(); openWaUrl(buildStatusWaUrl()); }}
           style={{ padding: '8px 12px', background: '#DCF8C6', color: '#128C7E', borderRadius: 99, fontSize: 12, fontWeight: 700, textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 4 }}><SvgChat /> Notificar</a>}
         <button type="button" onClick={() => setMenuOpen(true)} aria-haspopup="dialog" aria-expanded={menuOpen} data-testid="orderMenu"
           aria-label={'Más acciones del pedido' + orderRef}
