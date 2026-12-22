@@ -1273,16 +1273,21 @@ function useRefCounts(token) {
   }, [token]);
   return _refStore.counts; // null = todavía sin cargar
 }
+// Guarda un vector ya calculado y lo suma a lo cargado en memoria (lo usa "Sugerir datos" sin recargar).
+async function saveLearnedRef(token, pid, vector) {
+  const id = String(pid), r = await apiCall('identify/ref/add', { token, id, vector });
+  const n = r && Number.isInteger(r.count) ? r.count : Math.min(REFS_PER_PRODUCT, refCountOf(id) + 1);
+  if (_refStore.promise) _refStore.promise.then(d => { if (d && d.refs) d.refs[id] = [...(d.refs[id] || []), vector].slice(-REFS_PER_PRODUCT); }).catch(() => {});
+  setRefCount(id, n);
+  return n;
+}
 // Guarda una foto de la joya como referencia, sin bloquear la pantalla. Fuente: un archivo de
 // la cámara o el dataUrl de una foto ya tomada. Nunca se usan los cuadros del escáner QR (esos
 // muestran la etiqueta, no la joya). Devuelve una promesa con el nuevo total de la pieza.
 async function teachPieceFromPhoto(token, pid, src) {
   const dataUrl = src && src.dataUrl ? src.dataUrl : (await photoToJpegBase64(src, 640, 0.8)).dataUrl;
-  const q = await embedQueryPhoto(dataUrl);
-  const r = await apiCall('identify/ref/add', { token, id: String(pid), vector: learnedRefVector(q) });
-  const n = r && Number.isInteger(r.count) ? r.count : Math.min(REFS_PER_PRODUCT, refCountOf(pid) + 1);
-  setRefCount(pid, n);
-  return n;
+  const q = await addPieceTo(await embedQueryPhoto(dataUrl), dataUrl);
+  return saveLearnedRef(token, pid, learnedRefVector(q));
 }
 // Aviso único al estrenar una versión nueva del identificador (RECOG_VERSION, 22 nov: v2) si el
 // Worker ya tiene fotos reales aprendidas: se calcularon con la huella anterior y no se pueden
@@ -1299,7 +1304,7 @@ function RecogUpgradeNotice({ token, counts }) {
   useEffect(() => { if (!seen && counts && !total) markSeen(); }, [seen, counts, total]); // nada que avisar
   if (seen || !counts || !total) return null;
   const clearAll = async () => {
-    if (!window.confirm('¿Borrar las ' + total + ' fotos reales aprendidas (' + ids.length + ' pieza' + (ids.length === 1 ? '' : 's') + ')? Después puedes volver a registrarlas con "Registrar fotos".')) return;
+    if (!window.confirm('¿Borrar las ' + total + ' fotos reales aprendidas (' + ids.length + ' pieza' + (ids.length === 1 ? '' : 's') + ')? Después puedes volver a registrarlas con "Enseñar a la IA".')) return;
     setBusy(true); setMsg('');
     let okN = 0;
     for (const id of ids) {
@@ -1703,7 +1708,9 @@ function describeImageB64(img) {
   return b64;
 }
 async function suggestCore({ img, q, items, cats, mats, token, useAi = true, onPhase }) {
-  const sug = localProductSuggestion(q, items, { tone: photoTone(img) });
+  // Fotos reales aprendidas (22 dic): también cuentan para "parecidas". Sin conexión con el Worker se sigue sin ellas.
+  const learned = q.piece ? await loadRefCounts(token).then(r => learnedPieces(r && r.refs)).catch(() => null) : null;
+  const sug = localProductSuggestion(q, items, { tone: photoTone(img), learned });
   if (!sug) throw new Error('No hay piezas del catálogo para comparar.');
   const top3 = sug.neighbors.slice(0, 3);
   const topScore = sug.neighbors.length ? sug.neighbors[0].score : -2;
@@ -1900,6 +1907,27 @@ function prePublishWarnings({ products, baseProds, stock, pendingStock, pieceIte
 // /stock/set solo acepta productos que ya están en el catálogo publicado (la tienda tarda 1–2 min),
 // así que la cantidad de una pieza nueva queda pendiente en este teléfono y se manda después de
 // publicar (se reintenta al cargar el stock hasta que entre).
+// Fotos para enseñar a la IA de una pieza NUEVA (22 dic): el Worker solo acepta piezas ya publicadas, así
+// que las huellas (números, no la foto) esperan acá hasta que la pieza está en el catálogo publicado.
+const PENDING_LEARN_KEY = 'cacusa-admin-pending-learn';
+function pendingLearnRead() { try { const o = JSON.parse(localStorage.getItem(PENDING_LEARN_KEY) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (_) { return {}; } }
+function pendingLearnWrite(o) { try { if (Object.keys(o).length) localStorage.setItem(PENDING_LEARN_KEY, JSON.stringify(o)); else localStorage.removeItem(PENDING_LEARN_KEY); } catch (_) {} }
+let _learnFlushing = false;
+async function flushPendingLearn(token, listed) {
+  if (_learnFlushing) return;
+  _learnFlushing = true;
+  try {
+    for (const id of Object.keys(pendingLearnRead())) {
+      if (listed && !(id in listed)) continue;
+      for (const vector of [...(pendingLearnRead()[id] || [])]) {
+        await saveLearnedRef(token, id, vector);
+        const o = pendingLearnRead(); o[id] = (o[id] || []).filter(x => x !== vector); if (!o[id].length) delete o[id];
+        pendingLearnWrite(o);
+      }
+    }
+  } catch (e) { console.warn('fotos por aprender:', e && e.message); } // quedan guardadas: se reintenta la próxima vez
+  _learnFlushing = false;
+}
 const PENDING_STOCK_KEY = 'cacusa-admin-pending-stock';
 function pendingStockRead() { try { const o = JSON.parse(localStorage.getItem(PENDING_STOCK_KEY) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (_) { return {}; } }
 function pendingStockWrite(o) { try { if (Object.keys(o).length) localStorage.setItem(PENDING_STOCK_KEY, JSON.stringify(o)); else localStorage.removeItem(PENDING_STOCK_KEY); } catch (_) {} }
@@ -2247,7 +2275,7 @@ function BatchIntakeModal({ token, products, categories, materials, costs, margi
         const mv = await stockAddRelative(token, id, Number(g.qty), 'Ingreso por lote');
         const cur = mv.from != null ? mv.from : 0, next = mv.to != null ? mv.to : cur + Number(g.qty);
         // Las fotos del taller sirven como fotos reales aprendidas de esa pieza (como "Sí, es el mismo").
-        for (const ph of gph.slice(0, 3)) if (ph.q.kind === RECOG_KIND && ph.q.embRef) apiCall('identify/ref/add', { token, id, vector: learnedRefVector(ph.q) }).then(r => { if (r && Number.isInteger(r.count)) setRefCount(id, r.count); }).catch(() => {});
+        for (const ph of gph.slice(0, 3)) if (ph.q.kind === RECOG_KIND && ph.q.embRef) saveLearnedRef(token, id, learnedRefVector(ph.q)).catch(() => {});
         if (g.cost !== '') { try { const r = await apiCall('cost/set', { token, items: [{ id, cost: Number(g.cost), currency: g.currency }] }); onCostsSaved && onCostsSaved(r); } catch (_) {} }
         onStockAdded && onStockAdded(c.p, cur, next);
         setGroup(gid, { status: 'done', result: `Stock ${normalizeSku(c.p.sku) || c.p.name}: ${cur} → ${next}` });
@@ -2568,6 +2596,27 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
   const touched = useRef(new Set());
   const [sugTags, setSugTags] = useState({}); // campo → 'ia' | 'local' (etiqueta "sugerido")
   const [sugBusy, setSugBusy] = useState(false);
+  // Fotos extra para enseñar a la IA (22 dic): solo su huella; no van a la tienda ni al producto.
+  const [learnShots, setLearnShots] = useState([]); // [{ url, vector, piece }]
+  const [learnBusy, setLearnBusy] = useState('');
+  const [learnErr, setLearnErr] = useState('');
+  const learnFileRef = useRef(null);
+  const onLearnFiles = async e => {
+    const files = Array.from(e.target.files || []).slice(0, REFS_PER_PRODUCT - learnShots.length);
+    e.target.value = '';
+    if (!files.length || learnBusy) return;
+    setLearnErr('');
+    try {
+      for (let i = 0; i < files.length; i++) {
+        setLearnBusy(`Aprendiendo de la foto ${i + 1} de ${files.length}…`);
+        const ph = await photoToJpegBase64(files[i], 640, 0.8);
+        const q = await addPieceTo(await embedQueryPhoto(ph.dataUrl), ph.dataUrl);
+        const vector = learnedRefVector(q);
+        setLearnShots(l => l.some(x => x.vector === vector) ? l : [...l, { url: ph.dataUrl, vector, piece: !!(q.piece && q.pieceOk) }].slice(0, REFS_PER_PRODUCT));
+      }
+    } catch (er) { setLearnErr('No se pudo usar la foto: ' + ((er && er.message) || 'error')); }
+    setLearnBusy('');
+  };
   const [sugInfo, setSugInfo] = useState(null); // { neighbors: [{ id, sku, name, img }], note }
   const [sugPhase, setSugPhase] = useState(''); // texto de avance mientras sugiere
   const [sugPrice, setSugPrice] = useState(null); // precio de las parecidas (para la sugerencia junto al precio)
@@ -2636,7 +2685,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       // La foto del taller sirve como foto real aprendida de esa pieza (solo con la huella actual).
       const pq = photoQRef.current;
       if (pq && pq.src === imgPrev && pq.q.kind === RECOG_KIND) {
-        apiCall('identify/ref/add', { token, id: String(c.p.id), vector: learnedRefVector(pq.q) }).then(r => { if (r && Number.isInteger(r.count)) setRefCount(c.p.id, r.count); }).catch(() => {});
+        saveLearnedRef(token, c.p.id, learnedRefVector(pq.q)).catch(() => {});
       }
       onDupStock && onDupStock(c.p, cur, next);
       onClose();
@@ -2690,7 +2739,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
         return n;
       });
       setTimeout(() => setSugTags(t => ({ ...t, ...tags })), 0);
-      if (!hasClose) note = (note ? note + '. ' : '') + 'No encontré piezas parecidas en tu catálogo (diseño nuevo): revisa el precio';
+      if (!hasClose) note = (note ? note + '. ' : '') + newDesignNote(sug.neighbors);
       setSugInfo({ note, neighbors: close.slice(0, 3).map(x => ({ id: String(x.p.id), sku: normalizeSku(x.p.sku) || x.p.name, name: x.p.name, img: productImageUrl(x.p) })) });
     } catch (e) {
       setSugInfo({ note: 'No se pudo sugerir: ' + ((e && e.message) || 'error'), neighbors: [] });
@@ -2836,6 +2885,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       : null;
     onSave({
       ...form,
+      ...(isNew && learnShots.length ? { _learn: learnShots.map(x => x.vector) } : {}),
       name_en,
       description_en,
       id: form.id || Date.now(),
@@ -2996,6 +3046,33 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
               )}
             </div>
           )}
+          {isNew && imgPrev && !uploading && (
+            <div data-testid="learnBox" style={{ marginTop: 10, background: '#F7F3FA', borderRadius: 10, padding: '10px 12px' }}>
+              <div style={{ fontSize: 13, fontWeight: 800, color: '#5B3F8A' }}>Enseñar a la IA con más fotos <span style={{ fontWeight: 600, color: '#7A6880' }}>(opcional)</span></div>
+              <div style={{ fontSize: 12, color: '#7A6880', margin: '3px 0 8px', lineHeight: 1.45 }}>Sube fotos de esta misma pieza: en la mesa, puesta o de otro ángulo. Así la reconoce mejor y la usa para sugerir datos de piezas parecidas. No salen en la tienda.</div>
+              <button type="button" onClick={() => learnFileRef.current && learnFileRef.current.click()} disabled={!!learnBusy || learnShots.length >= REFS_PER_PRODUCT}
+                style={{ width: '100%', minHeight: 44, padding: '9px 12px', borderRadius: 99, border: '1.5px solid #D9C9EE', background: 'white', color: '#5B3F8A', fontWeight: 700, fontSize: 13, cursor: learnBusy ? 'default' : 'pointer' }}>
+                {learnBusy || (learnShots.length >= REFS_PER_PRODUCT ? 'Máximo de fotos alcanzado' : learnShots.length ? 'Agregar más fotos' : 'Subir fotos para la IA')}
+              </button>
+              <input ref={learnFileRef} type="file" accept="image/*" multiple aria-label="Fotos para enseñar a la IA" style={{ display: 'none' }} onChange={onLearnFiles} />
+              {learnShots.length > 0 && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  {learnShots.map((x, i) => (
+                    <span key={x.vector.slice(0, 40) + i} style={{ position: 'relative' }}>
+                      <img src={x.url} alt={'Foto para la IA ' + (i + 1)} style={{ width: 60, height: 60, borderRadius: 10, objectFit: 'cover', display: 'block' }} />
+                      <button type="button" aria-label={'Quitar foto para la IA ' + (i + 1)} onClick={() => setLearnShots(l => l.filter(y => y !== x))}
+                        style={{ position: 'absolute', top: -7, right: -7, width: 26, height: 26, borderRadius: '50%', border: 'none', background: '#4A3B52', color: 'white', fontSize: 12, cursor: 'pointer' }}>✕</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div role="status" aria-live="polite" style={{ fontSize: 12, color: '#15803D', marginTop: learnShots.length ? 8 : 0 }}>
+                {learnShots.length > 0 && !learnBusy && `✓ ${learnShots.length} foto${learnShots.length === 1 ? '' : 's'} lista${learnShots.length === 1 ? '' : 's'}. Se guarda${learnShots.length === 1 ? ' sola' : 'n solas'} cuando publiques el producto.`}
+              </div>
+              {learnShots.some(x => !x.piece) && <div style={{ fontSize: 12, color: '#92400E', marginTop: 4 }}>En {learnShots.filter(x => !x.piece).length} no se distingue bien la joya del fondo: sirve para reconocerla, pero no para sugerir datos.</div>}
+              {learnErr && <div role="alert" style={{ fontSize: 12, color: '#DC2626', marginTop: 4 }}>{learnErr}</div>}
+            </div>
+          )}
         </div>
 
         {/* Additional gallery images */}
@@ -3055,7 +3132,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
               <span style={{ flexBasis: '100%', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
                 <button type="button" onClick={() => onEnroll(product)}
                   style={{ fontSize: 12, fontWeight: 700, padding: '6px 12px', borderRadius: 99, border: 'none', background: 'linear-gradient(135deg,#E8508A,#9B5DE5)', color: 'white', cursor: 'pointer' }}>
-                  📷 Mejorar reconocimiento (opcional)
+                  Enseñar a la IA con más fotos
                 </button>
                 <RefBadge n={refCountsPM ? (refCountsPM[String(product.id)] || 0) : null} />
                 {(product.available === false || !productImageUrl(product)) && <span style={{ fontSize: 11, color: '#92400E' }}>Pausada o sin foto: el identificador no la compara hasta que esté activa con foto.</span>}
@@ -3345,7 +3422,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
 
         <div style={{ display: 'flex', gap: 10 }}>
           <button onClick={confirmClose} style={{ flex: 1, padding: 13, border: '1.5px solid #ddd', borderRadius: 99, color: '#666', fontSize: 14, fontWeight: 600, cursor: 'pointer' }}>Cancelar</button>
-          <button onClick={save} disabled={!form.name || !form.price || translating || uploading || galleryUploading}
+          <button onClick={save} disabled={!form.name || !form.price || translating || uploading || galleryUploading || !!learnBusy}
             style={{ flex: 2, padding: 13, background: 'linear-gradient(135deg,#C0336E,#9B5DE5)', color: 'white', borderRadius: 99, fontSize: 14, fontWeight: 700, boxShadow: '0 4px 16px rgba(155,93,229,.35)', opacity: (!form.name || !form.price || translating || uploading || galleryUploading) ? .5 : 1, cursor: (translating || uploading || galleryUploading) ? 'wait' : 'pointer', border: 'none' }}>
             {translating ? '🌐 Traduciendo al inglés…' : (uploading || galleryUploading) ? '⏳ Espera a que suba la foto…' : (isNew ? '+ Agregar Producto' : '💾 Guardar Cambios')}
           </button>
@@ -5194,15 +5271,62 @@ function dequantizeEmb(b64) {
   try {
     const bin = atob(b64); if (bin.length !== EMB_DIM) return null;
     const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    if (hasPackedPiece(u)) u.fill(0, PIECE_REF_AT); // lo de atrás es la huella de la pieza, no parte de esta
     return l2norm(Float32Array.from(new Int8Array(u.buffer)));
   } catch (_) { return null; }
+}
+// ── Huella SOLO DE LA PIEZA de una foto aprendida (22 dic) ──
+// "Sugerir datos" compara solo la joya (embedPiece), pero las fotos aprendidas guardaban solo la huella
+// de la foto entera: no le servían. La huella usa 896 de los 1280 bytes que exige el Worker; en los que
+// sobran va la de la pieza a 3 bits por número (336 bytes) + una marca. Así una foto sigue siendo UNA
+// referencia y el Worker no cambia. Una referencia sin marca (de antes) solo sirve al identificador.
+const PIECE_REF_AT = 896, PIECE_REF_BYTES = PIECE_REF_AT * 3 / 8, PIECE_REF_MARK = [80, 73, 69, 1];
+// Signo + 4 niveles elegidos (Lloyd) con las 126 huellas del catálogo: coseno medio 0,963 con la original.
+const PIECE_REF_LEVELS = [0.27, 0.91, 1.917, 4.296];
+function hasPackedPiece(u) { return PIECE_REF_MARK.every((m, i) => u[PIECE_REF_AT + PIECE_REF_BYTES + i] === m); }
+function packPieceRef(b64, piece) {
+  const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  for (let i = PIECE_REF_AT; i < u.length; i++) if (u[i]) return b64; // huella de otro tamaño: no hay lugar
+  let ss = 0; for (let i = 0; i < PIECE_REF_AT; i++) ss += piece[i] * piece[i];
+  const sg = Math.sqrt(ss / PIECE_REF_AT); if (!(sg > 0)) return b64;
+  for (let i = 0; i < PIECE_REF_AT; i++) {
+    const a = Math.abs(piece[i]) / sg, c = (piece[i] < 0 ? 4 : 0) + (a < 0.59 ? 0 : a < 1.414 ? 1 : a < 3.106 ? 2 : 3), bit = i * 3;
+    for (let k = 0; k < 3; k++) if (c >> k & 1) u[PIECE_REF_AT + (bit + k >> 3)] |= 1 << (bit + k & 7);
+  }
+  PIECE_REF_MARK.forEach((m, i) => { u[PIECE_REF_AT + PIECE_REF_BYTES + i] = m; });
+  let out = ''; for (let i = 0; i < u.length; i++) out += String.fromCharCode(u[i]);
+  return btoa(out);
+}
+function unpackPieceRef(b64) {
+  try {
+    const bin = atob(b64); if (bin.length !== EMB_DIM) return null;
+    const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    if (!hasPackedPiece(u)) return null;
+    const v = new Float32Array(EMB_DIM);
+    for (let i = 0; i < PIECE_REF_AT; i++) { let c = 0; for (let k = 0; k < 3; k++) { const b = i * 3 + k; c |= (u[PIECE_REF_AT + (b >> 3)] >> (b & 7) & 1) << k; } v[i] = (c & 4 ? -1 : 1) * PIECE_REF_LEVELS[c & 3]; }
+    return l2norm(v);
+  } catch (_) { return null; }
+}
+// {id: [base64]} del Worker → Map id → [huella de pieza]
+function learnedPieces(raw) {
+  const m = new Map();
+  for (const [id, list] of Object.entries(raw || {})) { const v = (Array.isArray(list) ? list : []).map(unpackPieceRef).filter(Boolean); if (v.length) m.set(String(id), v); }
+  return m;
+}
+// Agrega a q la huella de la pieza (si no la tiene) para guardar la foto como referencia.
+async function addPieceTo(q, dataUrl) {
+  if (!q || q.piece !== undefined) return q;
+  try { const eng = await loadRecognitionModel(); if (pieceAvailable(eng)) { const pe = await embedPiece(eng, await loadImg(dataUrl, false)); q.piece = pe.emb; q.pieceOk = pe.ok; } }
+  catch (e) { console.warn('pieza:', e && e.message); }
+  return q;
 }
 // Vector para guardar como referencia aprendida (/identify/ref/add). El Worker no guarda la
 // versión: las que hay se tratan como de la versión actual (RECOG_VERSION). Si v2 no cargó y
 // el panel quedó en v1 de respaldo, NO se guarda nada (no mezclar huellas de dos versiones).
 function learnedRefVector(q) {
   if (!q || q.kind !== RECOG_KIND) throw new Error('El identificador mejorado no terminó de cargar (modo básico): esta foto no se guarda como referencia. Recarga la página e inténtalo de nuevo.');
-  return quantizeEmb(q.embRef || q.emb);
+  const b64 = quantizeEmb(q.embRef || q.emb);
+  return q.piece && q.pieceOk ? packPieceRef(b64, q.piece) : b64;
 }
 // ── "Entrenamiento" con el catálogo ──
 // La red no se re-entrena (no hace falta y en el navegador sería lento): se le enseñan
@@ -5407,6 +5531,15 @@ const SUGGEST_MIN = 0.60;
 // SUGGEST_GAP): si una pieza se parece mucho (p. ej. 0,7) y las otras apenas (0,4), solo se muestra
 // la que de verdad se parece. Robin vio "Se parece a" con anillos que no tenían nada que ver.
 const SUGGEST_GAP = 0.10;
+// Aviso cuando ninguna pasa SUGGEST_MIN (22 dic): nombra la más cercana si tiene algún parecido, con su
+// precio, en vez de "no encontré parecidas" (parecía que la IA no había hecho nada).
+const SUGGEST_NEAR = 0.40;
+function newDesignNote(neighbors) {
+  const x = neighbors && neighbors[0];
+  if (!x || !(x.score >= SUGGEST_NEAR)) return 'Es un diseño nuevo: ninguna pieza de tu catálogo se le parece. Revisa el precio';
+  const price = Number(x.p.price) > 0 ? ', de $' + Number(x.p.price) : '';
+  return 'Es un diseño nuevo. La pieza más cercana es ' + [normalizeSku(x.p.sku), x.p.name].filter(Boolean).join(' · ') + price + '. Revisa el precio';
+}
 function voteBy(list, key) {
   const acc = new Map(); let tot = 0;
   for (const x of list) { const v = key(x.p); if (v == null || v === '') continue; acc.set(v, (acc.get(v) || 0) + x.w); tot += x.w; }
@@ -5444,7 +5577,7 @@ const SUGGEST_WORDS = {
 function localProductSuggestion(q, items, opts) {
   const o = opts || {};
   // (28 nov) Con huella de pieza (q.piece e items con it.piece) se compara solo la pieza.
-  const ranked = q.piece && items.some(it => it.piece) ? rankPiece(q.piece, items, o.k || SUGGEST_K) : rankCatalog(q, items, null, 'Todas', o.k || SUGGEST_K);
+  const ranked = q.piece && items.some(it => it.piece) ? rankPiece(q.piece, items, o.k || SUGGEST_K, o.learned) : rankCatalog(q, items, null, 'Todas', o.k || SUGGEST_K);
   if (!ranked.length) return null;
   const top = ranked[0].score, nb = ranked.map(r => ({ p: r.p, score: r.score, w: Math.exp((r.score - top) / 0.05) }));
   const cat = voteBy(nb, p => p.category), mat = voteBy(nb, p => p.material), col = voteBy(nb, p => p.color);
@@ -5797,10 +5930,12 @@ function preparePieceItems(items, onProgress, opts) {
 }
 // Similitud de una huella de pieza con un producto = la mejor con sus fotos de referencia.
 // → [{ p, score, same }] ordenado (solo productos con pieza aislada). Sin color (es de la foto entera).
-function rankPiece(qPiece, items, topN = 5) {
+// learned (opcional): Map id → huellas de pieza de las fotos reales aprendidas (learnedPieces).
+function rankPiece(qPiece, items, topN = 5, learned = null) {
   const out = [];
   for (const it of items) {
-    const refs = it.piece ? it.piece.refs : [];
+    const extra = learned && learned.get(String(it.p.id));
+    const refs = [...(it.piece ? it.piece.refs : []), ...(extra || [])];
     if (!qPiece || !refs.length) continue;
     let s = -2; for (const r of refs) s = Math.max(s, dot(qPiece, r));
     out.push({ p: it.p, score: s, emb: s });
@@ -6328,12 +6463,10 @@ function EnrollPhotosModal({ products, token, onClose, onlyId = null }) {
       for (let i = 0; i < batch.length; i++) {
         setStatus(`Procesando foto ${i + 1} de ${batch.length}…`);
         const ph = await photoToJpegBase64(batch[i], 640, 0.8);
-        const q2 = await embedQueryPhoto(ph.dataUrl);
+        const q2 = await addPieceTo(await embedQueryPhoto(ph.dataUrl), ph.dataUrl);
         setStatus(`Guardando foto ${i + 1} de ${batch.length}…`);
-        const r = await apiCall('identify/ref/add', { token, id: String(cur.id), vector: learnedRefVector(q2) });
+        await saveLearnedRef(token, cur.id, learnedRefVector(q2));
         saved++;
-        const n = r && Number.isInteger(r.count) ? r.count : cnt(cur) + 1;
-        setRefCount(cur.id, n);
         setShots(s => [...s, ph.dataUrl]);
       }
       if (saved && !shots.length) setDone(d => d + 1);
@@ -6349,7 +6482,7 @@ function EnrollPhotosModal({ products, token, onClose, onlyId = null }) {
   return (
     <Modal onClose={onClose} labelledBy="enrollTitle" boxStyle={{ maxWidth: 480, maxHeight: '92vh', overflowY: 'auto', padding: 20 }} overlayStyle={{ padding: 10 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-        <div id="enrollTitle" style={{ fontWeight: 800, fontSize: 17, color: '#1A1118' }}>📸 Registrar fotos {onlyId != null ? 'de esta pieza' : 'de piezas'}</div>
+        <div id="enrollTitle" style={{ fontWeight: 800, fontSize: 17, color: '#1A1118' }}>Enseñar a la IA con fotos {onlyId != null ? 'de esta pieza' : 'de piezas'}</div>
         <button type="button" onClick={onClose} aria-label="Cerrar" style={{ width: 32, height: 32, borderRadius: '50%', background: '#F9F5F7', color: '#7A6880', border: 'none', cursor: 'pointer', fontSize: 16 }}>✕</button>
       </div>
       {withN != null && onlyId == null && (
@@ -6707,8 +6840,8 @@ function AddPieceModal({ order, token, photo, products, categories, stock, onRet
         try {
           const k = shotKey(sh), i = last ? last.keys.indexOf(k) : -1;
           const q = i >= 0 ? last.qs[i] : await shotQuery(sh);
-          const r = await apiCall('identify/ref/add', { token, id: String(pid), vector: learnedRefVector(q) });
-          if (r && Number.isInteger(r.count)) setRefCount(pid, r.count);
+          if (sh.dataUrl) await addPieceTo(q, sh.dataUrl);
+          await saveLearnedRef(token, pid, learnedRefVector(q));
         } catch (e) { console.warn('identify/ref/add:', e && e.message); }
       }
     })();
@@ -12701,7 +12834,7 @@ function HomeTab({ name, attention, sales, onGo, mobile, productsCount, dataStat
       <div style={{ display: 'grid', gridTemplateColumns: mobile ? '1fr 1fr' : 'repeat(4, minmax(0, 1fr))', gap: 10 }}>
         {action('new', '+ Nuevo producto', '✦', true)}
         {action('addpiece', 'Agregar pieza (foto/QR)', '◇')}
-        {action('enroll', 'Registrar fotos', '◈')}
+        {action('enroll', 'Enseñar a la IA', '◈')}
         {action('board', 'Preparar pedidos', '▦')}
       </div>
     </section>
@@ -13599,7 +13732,7 @@ function App() {
       // Pedidos: ya no se resave acá — cada pedido se persiste al instante en su propia
       // llave (ver updateOrderRemote/deleteOrderRemote/apiOrderManual más arriba).
       setDirty(false);
-      if (Object.keys(pendingStockRead()).length) [80000, 160000, 300000].forEach(ms => setTimeout(() => loadStock(), ms)); // stock de piezas nuevas, cuando la tienda ya las tenga
+      if (Object.keys(pendingStockRead()).length || Object.keys(pendingLearnRead()).length) [80000, 160000, 300000].forEach(ms => setTimeout(() => loadStock(), ms)); // stock de piezas nuevas, cuando la tienda ya las tenga
       setSyncMsg('✅ ¡Publicado en cacusabytaitus.com! La tienda se actualiza en 1–2 min.');
       setTimeout(() => setSyncMsg(''), 8000);
     } catch (e) {
@@ -13674,10 +13807,11 @@ function App() {
     if (items.length) setPrePub(items); else publish();
   };
   const saveProduct = async p => {
-    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, _gift, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
+    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, _gift, _learn, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
     if (_gift !== undefined) setGiftIds(ids => _gift ? (ids.includes(String(prodRaw.id)) ? ids : [...ids, String(prodRaw.id)]) : ids.filter(x => x !== String(prodRaw.id)));
     // Stock y costo nunca entran al producto (data/products.json es público).
     const known = products.some(x => x.id === prodRaw.id) && pubBaseRef.current && pubBaseRef.current.prods.has(String(prodRaw.id));
+    if (Array.isArray(_learn) && _learn.length) { const o = pendingLearnRead(); o[String(prodRaw.id)] = _learn; pendingLearnWrite(o); }
     if (_stock !== undefined) {
       if (known) saveStock(prodRaw.id, _stock).catch(e => setSyncMsg('✕ No se guardó el stock (' + ((e && e.message) || 'error') + ').'));
       else addPendingStock(prodRaw.id, _stock);
@@ -13720,7 +13854,7 @@ function App() {
   // pantalla mostraba el cambio como si estuviera guardado).
   // Stock (18 nov): se lee del Worker (/stock/list) al entrar y al abrir Productos/Pedidos.
   const loadStock = async () => {
-    try { const r = await apiCall('stock/list', { token: session.token }); if (r && r.stock) { setStock(r.stock); flushPendingStock(r.stock); if (r.reorder && typeof r.reorder === 'object') setReorderPts(r.reorder); if (r.waiting && typeof r.waiting === 'object') setWaiting(r.waiting); } }
+    try { const r = await apiCall('stock/list', { token: session.token }); if (r && r.stock) { setStock(r.stock); flushPendingStock(r.stock); flushPendingLearn(session.token, r.stock); if (r.reorder && typeof r.reorder === 'object') setReorderPts(r.reorder); if (r.waiting && typeof r.waiting === 'object') setWaiting(r.waiting); } }
     catch (e) { if (e && e.status === 401) sessionExpired(); else console.warn('stock/list:', e && e.message); }
   };
   const loadCosts = async () => {
@@ -14666,7 +14800,7 @@ function App() {
               <span aria-hidden="true" style={SHEET_GLYPH}>✓</span><span style={{ flex: 1 }}>{bulkMode ? 'Salir de selección múltiple' : 'Selección múltiple'}<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>Precio, oferta, pausar o stock de varias a la vez</span></span>
             </button>
             <button type="button" style={SHEET_ITEM} data-testid="refsSummary" onClick={() => { setShowTools(false); openEnroll(); }}>
-              <span aria-hidden="true" style={SHEET_GLYPH}>◇</span><span style={{ flex: 1 }}>Registrar fotos<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>{refsWith == null ? 'Fotos reales para el identificador' : `${refsWith} de ${refsPool.length} piezas con fotos reales`}</span></span>
+              <span aria-hidden="true" style={SHEET_GLYPH}>◇</span><span style={{ flex: 1 }}>Enseñar a la IA con fotos<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>{refsWith == null ? 'Fotos reales para el identificador' : `${refsWith} de ${refsPool.length} piezas con fotos reales`}</span></span>
             </button>
             <button type="button" style={{ ...SHEET_ITEM, opacity: recoBusy ? .7 : 1 }} data-testid="updateSimilar" disabled={recoBusy} aria-busy={recoBusy} onClick={() => { setShowTools(false); updateSimilar(); }}>
               <span aria-hidden="true" style={SHEET_GLYPH}>✦</span><span style={{ flex: 1 }}>{recoBusy ? 'Calculando recomendaciones…' : 'Actualizar recomendaciones'}<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>"También te puede gustar" en la tienda</span></span>

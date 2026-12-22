@@ -480,3 +480,16 @@ pieza si el identificador ya preparó el catálogo en la sesión; si no, las de 
 material), sin foto principal, producto nuevo con stock 0. Nunca avisa por el costo.
 
 Pruebas: `pwbatch` (fotos reales, local), `pwquality`, `pwinvoice`, `pwcount`, `pwvoice`, `pwprepublish`.
+
+## Enseñar a la IA con fotos (22 dic)
+
+- "Registrar fotos" ahora se llama **Enseñar a la IA**. En **Nuevo producto** hay una caja para subir
+  hasta 10 fotos: solo se guarda su huella (no van a la tienda). Como el Worker solo acepta piezas
+  publicadas, esperan en `localStorage` (`cacusa-admin-pending-learn`) y se envían con `flushPendingLearn`
+  cuando `/stock/list` ya trae la pieza.
+- Cada foto aprendida lleva además la **huella solo de la pieza** (`packPieceRef`): 896 números a 3 bits
+  en los bytes que sobraban de los 1280 (coseno medio 0,963 con la original; máx. 0,14 de diferencia entre
+  piezas distintas del catálogo). El Worker no cambia. "Sugerir datos" y el ingreso por lote las comparan
+  (`learnedPieces` → `rankPiece`); "¿ya existe?" y gemelas siguen solo con las fotos del catálogo.
+- Las fotos aprendidas antes de esta fecha no traen esa huella: solo sirven al identificador.
+- Sin parecidas ≥ `SUGGEST_MIN`, el aviso nombra la más cercana (≥ `SUGGEST_NEAR` 0,40) y su precio.
