@@ -7304,8 +7304,8 @@ function EnvioIntlBox({ order }) {
       <div style={{ fontWeight: 800, color: '#075985' }}>Envío internacional (USPS)</div>
       {row('País', cc ? intlCountryName(cc) + ' (' + cc + ')' : '—', 'envioIntlPais')}
       {row('Servicio cotizado', ei.servicio || '—', 'envioIntlServicio')}
-      {row('Envío cobrado', fmtUsd(Math.max(0, (Number(order.envio) || 0) - (Number(ei.aranceles) || 0))) + ' (estimado)', 'envioIntlCobrado')}
-      {ei.aranceles > 0 && row('Aranceles cobrados', fmtUsd(ei.aranceles) + ' (estimado)', 'envioIntlAranceles')}
+      {row('Envío cobrado', fmtUsd(Math.max(0, (Number(order.envio) || 0) - (Number(ei.aranceles) || 0))) + (ei.gestionPct > 0 ? ` (estimado, con ${ei.gestionPct}%)` : ' (estimado)'), 'envioIntlCobrado')}
+      {ei.aranceles > 0 && row('Aranceles cobrados', fmtUsd(ei.aranceles) + (ei.gestionPct > 0 ? ` (estimado, con ${ei.gestionPct}%)` : ' (estimado)'), 'envioIntlAranceles')}
       {!(ei.aranceles > 0) && DDP_REQUIRED.includes(cc) && <div role="note" style={{ color: '#B91C1C', fontWeight: 700 }}>Aranceles NO cobrados. USPS exige prepagarlos: cóbralos a la clienta antes de comprar la guía.</div>}
       {(ei.pesoOz > 0) && row('Paquete estimado', ei.pesoOz + ' oz' + (m.length === 3 && m[0] ? ' · ' + m.join(' × ') + ' in' : ''), 'envioIntlPaquete')}
       <div style={{ color: '#7A6880', fontStyle: 'italic' }}>La guía se hace a mano en Click-N-Ship con este servicio; el peso real puede cambiar el precio.</div>
