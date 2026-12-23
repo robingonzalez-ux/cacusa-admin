@@ -289,6 +289,14 @@ Límites: en fotos de mesa o puestas (fondo no liso) diseños parecidos del mism
 café y dorado no se distinguen por color. Probado y descartado: juntar solo con la más parecida
 (parte más piezas de las que arregla) y, en el lote, solo restar 0,3 (PU019 verde y PU023 café seguían juntas).
 
+### Medir acierto (23 dic)
+
+Menú de herramientas → "Medir acierto" (`recogSelfTest`, `RecogTestModal`): con las huellas ya enseñadas
+(`/identify/refs`) saca una, la busca contra el catálogo y las demás, y muestra el % a la primera, entre las 3
+primeras y usando solo el catálogo; las confusiones (también delatan una foto enseñada en la pieza equivocada)
+y las piezas sin fotos, cada una con "Enseñar" (al cerrar vuelve a medir). Solo lee. Las tomas repetidas (coseno
+≥ 0,97) no cuentan como referencia. Usa la huella guardada (recorte, sin color): es una estimación.
+
 ### Similitud solo de la pieza (28 nov)
 
 Robin vio que las funciones que comparan productos entre sí juntaban piezas por el **fondo**: los 8

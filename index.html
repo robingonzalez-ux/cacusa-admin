@@ -6510,6 +6510,105 @@ function LabelPrintView({ view, onBack, onClose }) {
   );
 }
 
+// ── Medir acierto (23 dic) ──
+// Prueba el identificador con las fotos reales que ya se le enseñaron (sus huellas en /identify/refs, cada
+// una con su producto): saca UNA, la busca como si fuera nueva contra el catálogo y las demás enseñadas, y
+// mira si sale su producto. Solo lee; no guarda nada. Las repetidas (misma toma, coseno ≥ SELFTEST_SAME) se
+// sacan también, para no probar una foto contra sí misma. La huella guardada es la del recorte de la pieza
+// (embRef), sin color: el resultado es una estimación del uso real.
+const SELFTEST_SAME = 0.97, SELFTEST_MAX = 300, SELFTEST_FEW = 30;
+async function recogSelfTest(raw, items, eng, onProgress, isAlive) {
+  const byId = new Map(items.map(it => [String(it.p.id), it])), taught = {};
+  for (const [id, list] of Object.entries(raw || {})) { const l = (Array.isArray(list) ? list : []).filter(b => typeof b === 'string'); if (l.length && byId.has(String(id))) taught[String(id)] = l; }
+  let tests = [];
+  // Por vueltas (1ra foto de cada pieza, 2da…): si hay más de SELFTEST_MAX, entran todas las piezas.
+  for (let k = 0; k < REFS_PER_PRODUCT; k++) for (const id of Object.keys(taught)) if (taught[id][k]) tests.push({ id, k });
+  tests = tests.slice(0, SELFTEST_MAX);
+  const out = { n: 0, first: 0, top3: 0, firstCat: 0, pieces: Object.keys(taught).length, repeat: 0, conf: [] };
+  const rank = (q, refs) => {
+    let l = rankCatalog(q, items, refs, 'Todas', Infinity);
+    if (q.pieceHold && l.length > 1 && l[0].score - l[1].score < PIECE_DOUBT) l = rankCatalog({ ...q, piece: q.pieceHold }, items, refs, 'Todas', Infinity);
+    return l;
+  };
+  for (let i = 0; i < tests.length; i++) {
+    if (isAlive && !isAlive()) return null;
+    const { id, k } = tests[i], emb = dequantizeEmb(taught[id][k]);
+    if (emb) {
+      const rest = { ...taught, [id]: taught[id].filter((b, j) => { if (j === k) return false; const v = dequantizeEmb(b), same = !!v && dot(v, emb) >= SELFTEST_SAME; if (same) out.repeat++; return !same; }) };
+      const refs = prepareLearnedRefs(rest); refs.pieces = learnedPieces(rest);
+      const q = () => ({ emb, color: null, kind: eng.kind, cw: eng.cw, margin: eng.margin, pct: eng.pct, pieceHold: unpackPieceRef(taught[id][k]) });
+      const l = rank(q(), refs), pos = l.findIndex(x => String(x.p.id) === id);
+      out.n++; if (pos === 0) out.first++; if (pos >= 0 && pos < 3) out.top3++;
+      const only = rank(q(), { ...prepareLearnedRefs({}), pieces: new Map() });
+      if (only.length && String(only[0].p.id) === id) out.firstCat++;
+      if (pos !== 0 && l.length) {
+        const wrong = String(l[0].p.id), c = out.conf.find(x => x.id === id && x.wrong === wrong);
+        if (c) c.n++; else out.conf.push({ id, wrong, n: 1 });
+      }
+    }
+    if (i % 3 === 2) { if (onProgress) onProgress(i + 1, tests.length); await yieldUi(); }
+  }
+  out.conf.sort((a, b) => b.n - a.n);
+  return out;
+}
+function RecogTestModal({ products, token, onTeach, onClose }) {
+  const [st, setSt] = useState({ phase: 'load', i: 0, n: 0 }); // load | run | done | error
+  const [twins, setTwins] = useState(null);
+  const alive = useRef(true);
+  const byId = id => (products || []).find(p => String(p.id) === String(id));
+  const run = async () => {
+    setSt({ phase: 'load', i: 0, n: 0 });
+    try {
+      const got = await loadRefCounts(token, true);
+      const eng = await loadRecognitionModel();
+      if (eng.kind !== RECOG_KIND) throw new Error('El identificador mejorado no terminó de cargar. Recarga la página e inténtalo de nuevo.');
+      const cat = await prepareCatalogShared(products);
+      await preparePieceItems(cat.items, null, { cachedOnly: true }).catch(() => false);
+      computeTwins(cat.items, eng.ver).then(t => { if (alive.current) setTwins(t); }).catch(() => {});
+      const res = await recogSelfTest(got.refs, cat.items, eng, (i, n) => { if (alive.current) setSt({ phase: 'run', i, n }); }, () => alive.current);
+      if (!res || !alive.current) return;
+      setSt({ phase: 'done', res, counts: got.counts, ids: cat.items.map(it => String(it.p.id)) });
+    } catch (e) { if (alive.current) setSt({ phase: 'error', err: pieceErrMsg(e) }); }
+  };
+  useEffect(() => { alive.current = true; run(); return () => { alive.current = false; }; }, []);
+  const r = st.res, pct = x => r && r.n ? Math.round(100 * x / r.n) : 0;
+  // Sin fotos enseñadas: primero las que más se parecen a otra pieza.
+  const sim = id => (twins && twins.get(id) ? twins.get(id).sim : -1);
+  const missing = st.phase === 'done' ? st.ids.filter(id => !st.counts[id]).sort((a, b) => sim(b) - sim(a)) : [];
+  const Mini = ({ id }) => { const p = byId(id); return p ? <span style={{ display: 'flex', gap: 6, alignItems: 'center', flex: 1, minWidth: 0 }}>
+    <ZoomImg src={productImageUrl(p)} title={normalizeSku(p.sku)} sub={p.name} alt={'Foto de ' + p.name} style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover', flexShrink: 0 }} />
+    <span style={{ minWidth: 0, fontSize: 11.5, lineHeight: 1.25 }}><b>{normalizeSku(p.sku)}</b><span style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', color: '#7A6880', overflow: 'hidden' }}>{p.name}</span></span>
+  </span> : null; };
+  const teachBtn = id => <button type="button" onClick={() => onTeach(id)} aria-label={'Enseñar fotos de ' + ((byId(id) || {}).sku || 'la pieza')} style={{ fontSize: 12, fontWeight: 700, minHeight: 36, padding: '4px 12px', borderRadius: 99, border: '1px solid #D9C8EA', background: 'white', color: '#5B3F8A', cursor: 'pointer', flexShrink: 0 }}>Enseñar</button>;
+  const h = { fontSize: 13, fontWeight: 800, color: '#1A1118', margin: '16px 0 6px' }, row = { display: 'flex', gap: 8, alignItems: 'center', padding: '7px 0', borderTop: '1px solid #F0E8F2' };
+  return (
+    <Modal onClose={onClose} labelledBy="selfTestTitle" boxStyle={{ maxWidth: 480, maxHeight: '92vh', overflowY: 'auto', padding: 20 }} overlayStyle={{ padding: 10 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+        <div id="selfTestTitle" style={{ fontWeight: 800, fontSize: 17, color: '#1A1118' }}>Medir acierto</div>
+        <button type="button" onClick={onClose} aria-label="Cerrar" style={{ width: 32, height: 32, borderRadius: '50%', background: '#F9F5F7', color: '#7A6880', border: 'none', cursor: 'pointer', fontSize: 16 }}>✕</button>
+      </div>
+      <div style={{ fontSize: 12, color: '#7A6880', marginBottom: 10, lineHeight: 1.45 }}>Prueba el identificador con las fotos reales que ya le enseñaste: saca una, la busca como si fuera nueva y mira si acierta. No cambia el stock ni los productos.</div>
+      <div role="status" aria-live="polite" style={{ fontSize: 13, color: '#5B3F8A', fontWeight: 700 }}>{st.phase === 'load' ? 'Preparando el catálogo…' : st.phase === 'run' ? `Probando foto ${st.i} de ${st.n}…` : ''}</div>
+      {st.phase === 'error' && <div role="alert" style={{ fontSize: 12.5, color: '#DC2626', background: '#FEF2F2', borderRadius: 8, padding: '8px 10px' }}>{st.err} <button type="button" onClick={run} style={{ border: 'none', background: 'none', color: '#DC2626', fontWeight: 800, textDecoration: 'underline', cursor: 'pointer' }}>Reintentar</button></div>}
+      {r && r.n === 0 && <div data-testid="selfTestEmpty" style={{ fontSize: 13, background: '#FFF7ED', color: '#9A3412', borderRadius: 10, padding: 12 }}>Todavía no hay fotos enseñadas para medir. Enseña 2 o 3 fotos de algunas piezas y vuelve a probar.</div>}
+      {r && r.n > 0 && <div data-testid="selfTestResult" style={{ background: '#FAF7FB', borderRadius: 14, padding: 14 }}>
+        <div style={{ fontSize: 34, fontWeight: 900, color: '#1A1118', lineHeight: 1 }}>{pct(r.first)} %</div>
+        <div style={{ fontSize: 13, fontWeight: 700, marginTop: 4 }}>acierta a la primera ({r.first} de {r.n} fotos, {r.pieces} pieza{r.pieces === 1 ? '' : 's'})</div>
+        <div style={{ fontSize: 12.5, color: '#5E4D66', marginTop: 6 }}>Está entre las 3 primeras: <b>{pct(r.top3)} %</b>. Usando solo las fotos del catálogo: <b>{pct(r.firstCat)} %</b> a la primera.</div>
+        {r.n < SELFTEST_FEW && <div style={{ fontSize: 12, color: '#9A3412', marginTop: 6 }}>Son pocas fotos: toma el número como una idea, no como un dato firme.</div>}
+      </div>}
+      {r && r.conf.length > 0 && <section data-testid="selfTestConf"><h3 style={h}>Se confunden ({r.conf.length})</h3>
+        <div style={{ fontSize: 12, color: '#7A6880' }}>A la izquierda, la pieza correcta; a la derecha, la que eligió la app. Si las dos no se parecen en nada, puede que esa foto se haya enseñado en la pieza equivocada.</div>
+        {r.conf.slice(0, 20).map(c => <div key={c.id + c.wrong} style={{ ...row, flexWrap: 'wrap' }}><Mini id={c.id} /><span aria-hidden="true" style={{ color: '#9B5DE5', fontWeight: 800 }}>→</span><Mini id={c.wrong} />{teachBtn(c.id)}</div>)}
+      </section>}
+      {missing.length > 0 && <section data-testid="selfTestMissing"><h3 style={h}>Sin fotos enseñadas ({missing.length})</h3>
+        <div style={{ fontSize: 12, color: '#7A6880' }}>Primero las que más se parecen a otra pieza.</div>
+        {missing.slice(0, 12).map(id => <div key={id} style={row}><Mini id={id} />{teachBtn(id)}</div>)}
+      </section>}
+    </Modal>
+  );
+}
+
 // ── Registrar fotos (19 nov) — el mayor refuerzo del reconocimiento por foto ──
 // Por cada pieza se guardan 1–3 fotos reales (como se fotografía en el taller) en el Worker
 // (/identify/ref/add, máx. IDENTIFY_REFS_PER_PRODUCT = 10 por pieza). Mismo cálculo de huella
@@ -13550,6 +13649,8 @@ function App() {
   const [skuSeq, setSkuSeq]                 = useState({}); // config.skuSeq: último número entregado por prefijo
   const [showLabels, setShowLabels]         = useState(false);
   const [showEnroll, setShowEnroll]         = useState(false);
+  const [showSelfTest, setShowSelfTest]     = useState(false); // Medir acierto
+  const backToTest = useRef(false);        // se abrió "Enseñar" desde Medir acierto: al cerrar, vuelve a medir
   const [recoBusy, setRecoBusy]             = useState(false); // "También te puede gustar" (similar)
   const [recoMsg, setRecoMsg]               = useState('');
   const [enrollOnly, setEnrollOnly]         = useState(null); // id: "Registrar fotos" de una sola pieza
@@ -14934,8 +15035,9 @@ function App() {
         {prePub && <PrePublishModal items={prePub} onReview={() => setPrePub(null)} onPublish={() => { setPrePub(null); publish(); }}
           onEdit={p => { setPrePub(null); setEditProd(p); setShowModal(true); setActiveTab('products'); }} />}
         {showLabels && <LabelsModal products={products} categories={categories} stock={stock} onClose={() => setShowLabels(false)} />}
+        {showSelfTest && <RecogTestModal products={products} token={session.token} onClose={() => setShowSelfTest(false)} onTeach={id => { setShowSelfTest(false); backToTest.current = true; setEnrollOnly(String(id)); setShowEnroll(true); }} />}
         {showEnroll && !enrollOnly && <EnrollPhotosModal products={products} token={session.token} onClose={() => setShowEnroll(false)} />}
-        {showEnroll && enrollOnly && <EnrollPhotosModal products={products} token={session.token} onlyId={enrollOnly} onClose={() => { setShowEnroll(false); setEnrollOnly(null); }} />}
+        {showEnroll && enrollOnly && <EnrollPhotosModal products={products} token={session.token} onlyId={enrollOnly} onClose={() => { setShowEnroll(false); setEnrollOnly(null); if (backToTest.current) { backToTest.current = false; setShowSelfTest(true); } }} />}
 
         {delConfirm && (
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(26,17,36,.65)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
@@ -15013,6 +15115,9 @@ function App() {
             </button>
             <button type="button" style={SHEET_ITEM} data-testid="refsSummary" onClick={() => { setShowTools(false); openEnroll(); }}>
               <span aria-hidden="true" style={SHEET_GLYPH}>◇</span><span style={{ flex: 1 }}>Enseñar a la IA con fotos<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>{refsWith == null ? 'Fotos reales para el identificador' : `${refsWith} de ${refsPool.length} piezas con fotos reales`}</span></span>
+            </button>
+            <button type="button" style={SHEET_ITEM} data-testid="selfTestOpen" onClick={() => { setShowTools(false); setShowSelfTest(true); }}>
+              <span aria-hidden="true" style={SHEET_GLYPH}>✓</span><span style={{ flex: 1 }}>Medir acierto<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>Prueba el identificador con las fotos enseñadas</span></span>
             </button>
             <button type="button" style={{ ...SHEET_ITEM, opacity: recoBusy ? .7 : 1 }} data-testid="updateSimilar" disabled={recoBusy} aria-busy={recoBusy} onClick={() => { setShowTools(false); updateSimilar(); }}>
               <span aria-hidden="true" style={SHEET_GLYPH}>✦</span><span style={{ flex: 1 }}>{recoBusy ? 'Calculando recomendaciones…' : 'Actualizar recomendaciones'}<span style={{ display: 'block', fontSize: 11.5, fontWeight: 500, color: '#7A6880' }}>"También te puede gustar" en la tienda</span></span>
