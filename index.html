@@ -4012,7 +4012,7 @@ function IntlTestDialog({ token, mobile, onClose }) {
         </label>
       </div>
       <button type="button" onClick={run} disabled={busy} data-testid="intlTestRun" style={{ ...PK_BTN, marginTop: 10, background: '#C0336E', color: 'white', opacity: busy ? .7 : 1 }}>{busy ? 'Consultando…' : 'Probar'}</button>
-      <p style={{ margin: '8px 0 0', fontSize: 12, color: '#6B5E73', lineHeight: 1.45 }}>Solo consulta: no compra nada ni cambia lo que cobra la tienda.</p>
+      <p style={{ margin: '8px 0 0', fontSize: 12, color: '#6B5E73', lineHeight: 1.45 }}>Solo consulta: no compra nada.</p>
       {st && (
         <div role="status" aria-live="polite" data-testid="intlTestOut" style={{ marginTop: 10, fontSize: 12.5, lineHeight: 1.55, color: st.ok ? '#166534' : '#B91C1C', overflowWrap: 'anywhere' }}>
           {st.ok
@@ -7288,6 +7288,8 @@ const SvgChat = () => <svg aria-hidden="true" width="14" height="14" viewBox="0 
 function intlCountryName(cc) {
   try { return new Intl.DisplayNames(['es'], { type: 'region' }).of(cc) || cc; } catch (_) { return cc; }
 }
+// Destinos donde USPS exige prepagar aranceles (misma lista que INTL_DDP_REQUIRED del Worker y la tienda).
+const DDP_REQUIRED = 'AT BE DK EE FI FR GP GF MQ AD RE YT DE IT LU MT MC NL PT SK ES SE'.split(' ');
 function EnvioIntlBox({ order }) {
   const ei = order.envioIntl || {};
   const cc = String(ei.pais || (order.cliente && order.cliente.pais) || '').toUpperCase();
@@ -7302,7 +7304,9 @@ function EnvioIntlBox({ order }) {
       <div style={{ fontWeight: 800, color: '#075985' }}>Envío internacional (USPS)</div>
       {row('País', cc ? intlCountryName(cc) + ' (' + cc + ')' : '—', 'envioIntlPais')}
       {row('Servicio cotizado', ei.servicio || '—', 'envioIntlServicio')}
-      {row('Envío cobrado', fmtUsd(Number(order.envio) || 0) + ' (estimado)', 'envioIntlCobrado')}
+      {row('Envío cobrado', fmtUsd(Math.max(0, (Number(order.envio) || 0) - (Number(ei.aranceles) || 0))) + ' (estimado)', 'envioIntlCobrado')}
+      {ei.aranceles > 0 && row('Aranceles cobrados', fmtUsd(ei.aranceles) + ' (estimado)', 'envioIntlAranceles')}
+      {!(ei.aranceles > 0) && DDP_REQUIRED.includes(cc) && <div role="note" style={{ color: '#B91C1C', fontWeight: 700 }}>Aranceles NO cobrados. USPS exige prepagarlos: cóbralos a la clienta antes de comprar la guía.</div>}
       {(ei.pesoOz > 0) && row('Paquete estimado', ei.pesoOz + ' oz' + (m.length === 3 && m[0] ? ' · ' + m.join(' × ') + ' in' : ''), 'envioIntlPaquete')}
       <div style={{ color: '#7A6880', fontStyle: 'italic' }}>La guía se hace a mano en Click-N-Ship con este servicio; el peso real puede cambiar el precio.</div>
     </div>
