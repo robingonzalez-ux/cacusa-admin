@@ -2626,6 +2626,11 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
   const [stockDraft, setStockDraft] = useState(String(initStock));
   const initCost = costInfo && Number.isFinite(costInfo.cost) ? String(costInfo.cost) : '';
   const [costDraft, setCostDraft] = useState(initCost);
+  // Código del proveedor (23 dic): privado, para la aduana de Europa. Se guarda con /cost/set.
+  const sup = useSupplierCodes(token, true);
+  const initSup = !isNew && product ? String(sup.codes[String(product.id)] || '') : '';
+  const [supEdit, setSupEdit] = useState(null); // null = sin tocar
+  const supDraft = supEdit == null ? initSup : supEdit;
   const [qWarn, setQWarn] = useState(null); // aviso de calidad de la foto recién elegida
   const [dictNote, setDictNote] = useState('');
   const [showAllMeasures, setShowAllMeasures] = useState(false);
@@ -2901,7 +2906,8 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       ...cleanMeasures(form),
       _stock: stockChanged ? Number(stockDraft) : undefined,
       _gift: giftDraft !== !!inGifts ? giftDraft : undefined,
-      _cost: costDraft.trim() !== initCost ? (costDraft.trim() === '' ? null : Number(costDraft)) : undefined
+      _cost: costDraft.trim() !== initCost ? (costDraft.trim() === '' ? null : Number(costDraft)) : undefined,
+      _sup: supEdit != null && cleanSup(supEdit) !== initSup ? cleanSup(supEdit) : undefined
     });
   };
   const stockOk = /^\d{1,4}$/.test(String(stockDraft).trim());
@@ -3248,6 +3254,11 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
           <div>
             <label htmlFor="pmCost" style={lbl}>Costo USD (opcional)</label>
             <input id="pmCost" data-testid="pmCost" type="number" inputMode="decimal" min={0} step="0.01" value={costDraft} onChange={e => setCostDraft(e.target.value)} aria-describedby="pmStockHint" placeholder="Privado" style={{ ...inp, borderColor: costOk ? '#e4e4e4' : '#FCA5A5' }} />
+          </div>
+          <div style={{ gridColumn: 'span 2' }}>
+            <label htmlFor="pmSup" style={lbl}>Código del proveedor (opcional)</label>
+            <input id="pmSup" data-testid="pmSup" type="text" maxLength={70} value={supDraft} onChange={e => setSupEdit(e.target.value)} aria-describedby="pmSupHint" placeholder="Privado. Ejemplo: modelo de la factura" style={inp} />
+            <span id="pmSupHint" style={{ display: 'block', fontSize: 11, color: '#7A6880', marginTop: 4 }}>Lo pide la aduana de Europa. Si la pieza la haces tú, déjalo vacío: se usa tu SKU.</span>
           </div>
           <div style={{ gridColumn: 'span 2', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: -6 }}>
             <CountPhotoButton token={token} hint={form.name} testid="pmCount" onUse={n => setStockDraft(String(n))} />
@@ -3984,11 +3995,12 @@ function IntlTestDialog({ token, mobile, onClose }) {
   const [val, setVal] = React.useState('70');
   const [city, setCity] = React.useState('');
   const [orig, setOrig] = React.useState('');
+  const [lin, setLin] = React.useState('1');
   const [st, setSt] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const run = async () => {
     setBusy(true); setSt(null);
-    try { setSt(await apiCall('usps/intl-test', { token, country: cc, duties: true, value: Number(String(val).replace(',', '.')) || 0, city: city.trim(), origin: orig, hs: '711719' })); }
+    try { setSt(await apiCall('usps/intl-test', { token, country: cc, duties: true, value: Number(String(val).replace(',', '.')) || 0, city: city.trim(), origin: orig, hs: '711719', lines: Math.max(1, Math.min(30, parseInt(lin, 10) || 1)) })); }
     catch (e) { setSt({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
     finally { setBusy(false); }
   };
@@ -4005,6 +4017,9 @@ function IntlTestDialog({ token, mobile, onClose }) {
           <label key={id} htmlFor={id} style={{ fontSize: 12.5, fontWeight: 700, color: '#3D2E45', minWidth: 0 }}>{l}
             <input id={id} value={v} inputMode={mode} maxLength={28} onChange={e => set(e.target.value)} style={{ display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 44, marginTop: 4, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 16 }} />
           </label>))}
+        <label htmlFor="intlTestLines" style={{ gridColumn: '1 / -1', fontSize: 12.5, fontWeight: 700, color: '#3D2E45' }}>¿Cuántos productos distintos? (Europa cobra por cada uno)
+          <input id="intlTestLines" value={lin} type="number" min={1} max={30} inputMode="numeric" onChange={e => setLin(e.target.value)} style={{ display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 44, marginTop: 4, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 16 }} />
+        </label>
         <label htmlFor="intlTestOrig" style={{ gridColumn: '1 / -1', fontSize: 12.5, fontWeight: 700, color: '#3D2E45' }}>País donde se fabricaron las piezas
           <select id="intlTestOrig" value={orig} onChange={e => setOrig(e.target.value)} style={{ display: 'block', width: '100%', minHeight: 44, marginTop: 4, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 16, background: 'white' }}>
             {[['', 'No indicar'], ['US', 'Estados Unidos'], ['EC', 'Ecuador'], ['CN', 'China'], ['CO', 'Colombia'], ['MX', 'México'], ['IT', 'Italia'], ['BR', 'Brasil'], ['IN', 'India'], ['TR', 'Turquía']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
@@ -4024,7 +4039,7 @@ function IntlTestDialog({ token, mobile, onClose }) {
               {st.impuestos.total ? <>
                 {[['Envío', st.impuestos.envio], ['Aranceles', st.impuestos.aranceles], ['IVA / impuestos', st.impuestos.iva], ['Gestión', st.impuestos.gestion], ['Total de impuestos', st.impuestos.impuestos], ['Envío + impuestos', st.impuestos.total]].map(([l, v], i) => (
                   <div key={l} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontWeight: i > 3 ? 800 : 400 }}><span>{l}</span><span>${v}</span></div>))}
-                <div style={{ fontSize: 11.5, marginTop: 4 }}>Cotizado {st.impuestos.como}.</div>
+                <div style={{ fontSize: 11.5, marginTop: 4 }}>Cotizado {st.impuestos.como}{st.impuestos.lineas ? ` · ${st.impuestos.lineas} ${st.impuestos.lineas === 1 ? 'producto' : 'productos distintos'}` : ''}.</div>
               </> : <div style={{ color: '#B91C1C' }}>✕ {st.impuestos.error}</div>}
               {(st.impuestos.intentos || []).filter(x => x.respuesta).map(x => (
                 <details key={x.como} style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', fontWeight: 700 }}>Respuesta de USPS {x.como} ({x.status || 'sin conexión'})</summary>
@@ -7290,6 +7305,84 @@ function intlCountryName(cc) {
 }
 // Destinos donde USPS exige prepagar aranceles (misma lista que INTL_DDP_REQUIRED del Worker y la tienda).
 const DDP_REQUIRED = 'AT BE DK EE FI FR GP GF MQ AD RE YT DE IT LU MT MC NL PT SK ES SE'.split(' ');
+// 23 dic: países con reglas de aduana de la UE (piden identificador por producto en ventas a
+// consumidores desde el 1 nov 2026, y cobran por línea del formulario). usps.com/international/product-identifiers.htm
+const EU_CUSTOMS = 'AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE MC AD SM GP GF MQ RE YT'.split(' ');
+function euCustomsCc(v) {
+  const t = String(v || '').trim().toUpperCase();
+  if (EU_CUSTOMS.includes(t)) return t;
+  if (t.length < 4) return '';
+  const norm = x => String(x).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  return EU_CUSTOMS.find(c => ['es', 'en'].some(l => { try { return norm(new Intl.DisplayNames([l], { type: 'region' }).of(c)) === norm(t); } catch (_) { return false; } })) || '';
+}
+// Códigos del proveedor (privados: /supplier/list y /cost/set, nunca en data/products.json).
+let _supCodes = null, _supCodesP = null;
+const cleanSup = v => String(v).replace(/[\[\];=<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 70); // igual que el Worker
+function loadSupplierCodes(token) {
+  if (_supCodes) return Promise.resolve(_supCodes);
+  if (!_supCodesP) _supCodesP = apiCall('supplier/list', { token }).then(r => { _supCodes = (r && r.codes) || {}; return _supCodes; }).finally(() => { _supCodesP = null; });
+  return _supCodesP;
+}
+function useSupplierCodes(token, on) {
+  const [st, setSt] = React.useState({ codes: _supCodes || {}, ready: !!_supCodes, error: false });
+  React.useEffect(() => {
+    if (!on) return undefined;
+    let live = true;
+    loadSupplierCodes(token).then(c => live && setSt({ codes: c, ready: true, error: false })).catch(() => live && setSt({ codes: {}, ready: false, error: true }));
+    return () => { live = false; };
+  }, [token, on]);
+  return st;
+}
+// Una línea de aduana por producto distinto (igual que _intlLines() de la tienda).
+function customsLines(order, products) {
+  const by = new Map();
+  (order.productos || []).forEach(p => {
+    const cp = p && p.id != null && !p.isCombo ? (products || []).find(x => String(x.id) === String(p.id)) : null;
+    const key = p && p.id != null ? (p.isCombo ? 'c' : 'p') + p.id : 'n' + ((p && p.name) || '');
+    const cur = by.get(key) || { key, id: p && p.id, name: (p && p.name) || 'Pieza', sku: cp && cp.sku ? normalizeSku(cp.sku) : '', qty: 0 };
+    cur.qty += Number(p && p.qty) > 0 ? Number(p.qty) : 1;
+    by.set(key, cur);
+  });
+  return [...by.values()];
+}
+function PidCopy({ label, value, testid }) {
+  const [done, setDone] = React.useState(false);
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+      <span style={{ color: '#5B4A63' }}>{label}: <strong data-testid={testid} style={{ color: '#1A1118', overflowWrap: 'anywhere' }}>{value}</strong></span>
+      <button type="button" aria-label={'Copiar ' + label + ' ' + value} onClick={async () => { if (await copyText(value)) { setDone(true); setTimeout(() => setDone(false), 1800); } }}
+        style={{ minHeight: 32, padding: '0 10px', borderRadius: 99, border: '1.5px solid #BAE6FD', background: 'white', color: '#075985', fontWeight: 700, fontSize: 12, flexShrink: 0 }}>{done ? '✓ Copiado' : 'Copiar'}</button>
+    </div>
+  );
+}
+function EuPidBox({ order, products, token }) {
+  const cc = euCustomsCc((order.envioIntl && order.envioIntl.pais) || (order.cliente && order.cliente.pais));
+  const { codes, ready, error } = useSupplierCodes(token, !!cc);
+  if (!cc) return null;
+  const lines = customsLines(order, products);
+  if (!lines.length) return null;
+  const paid = Number(order.envioIntl && order.envioIntl.lineas) || 0;
+  return (
+    <div data-testid="euPid" role="group" aria-label="Códigos para la aduana de Europa" style={{ borderTop: '1px solid #EDE8EA', marginTop: 6, paddingTop: 6, fontSize: 12, display: 'grid', gap: 6 }}>
+      <div style={{ fontWeight: 800, color: '#075985' }}>Códigos para la aduana de Europa</div>
+      <div style={{ color: '#5B4A63' }}>En Click-N-Ship elige <strong>Business-to-Consumer (B2C)</strong> y haz <strong>{lines.length === 1 ? '1 línea' : lines.length + ' líneas'}</strong>, una por producto:</div>
+      {lines.map(l => {
+        const code = codes[String(l.id)] || '';
+        return (
+          <div key={l.key} data-testid="euPidLine" style={{ background: '#F0F9FF', borderRadius: 8, padding: '6px 8px', display: 'grid', gap: 4 }}>
+            <div style={{ fontWeight: 700, color: '#1A1118' }}>{l.qty} × {l.name}</div>
+            {l.sku ? <PidCopy label="Merchant PID" value={l.sku} testid="euPidM" /> : <div role="note" style={{ color: '#B91C1C', fontWeight: 700 }}>Sin SKU: esta pieza no está en el catálogo. Escribe un código propio.</div>}
+            {code ? <PidCopy label="Manufacturer PID" value={code} testid="euPidN" />
+              : l.sku && ready ? <><PidCopy label="Manufacturer PID" value={l.sku} testid="euPidN" />
+                <div role="note" style={{ color: '#92400E' }}>Es tu SKU: úsalo solo si la pieza la haces tú. Si la compras hecha, pon el código del proveedor en el producto.</div></> : null}
+          </div>
+        );
+      })}
+      {error && <div role="note" style={{ color: '#92400E' }}>No se pudieron leer los códigos del proveedor. Revisa que cacusa-admin esté actualizado.</div>}
+      {paid > 0 && lines.length > paid && <div role="note" data-testid="euPidWarn" style={{ color: '#B91C1C', fontWeight: 700 }}>Se cobraron aranceles por {paid === 1 ? '1 línea' : paid + ' líneas'} y ahora hay {lines.length}: compara el monto antes de comprar la guía.</div>}
+    </div>
+  );
+}
 function EnvioIntlBox({ order }) {
   const ei = order.envioIntl || {};
   const cc = String(ei.pais || (order.cliente && order.cliente.pais) || '').toUpperCase();
@@ -7743,6 +7836,7 @@ function OrderCard({ order, token, uspsDefault, products, categories, stock, onS
           </div>
         )}
         {order.envioIntl && <EnvioIntlBox order={order} />}
+        <EuPidBox order={order} products={products} token={token} />
         <div style={{ borderTop: '1px solid #EDE8EA', marginTop: 6, paddingTop: 6, display: 'flex', justifyContent: 'space-between', fontWeight: 800, fontSize: 14, color: '#1A1118' }}>
           <span>Total{order.envioPorCotizar ? ' (sin envío)' : ''}</span><span style={{ color: '#E8508A' }}>${order.total}</span>
         </div>
@@ -13841,7 +13935,7 @@ function App() {
     if (items.length) setPrePub(items); else publish();
   };
   const saveProduct = async p => {
-    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, _gift, _learn, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
+    const { surcharge, market, marketEC, marketUS, promoEnabled, promoPrice, promoLabel, promoEndsAt, _stock, _cost, _sup, _gift, _learn, cost: _c1, costCurrency: _c2, ...prodRaw } = p;
     if (_gift !== undefined) setGiftIds(ids => _gift ? (ids.includes(String(prodRaw.id)) ? ids : [...ids, String(prodRaw.id)]) : ids.filter(x => x !== String(prodRaw.id)));
     // Stock y costo nunca entran al producto (data/products.json es público).
     const known = products.some(x => x.id === prodRaw.id) && pubBaseRef.current && pubBaseRef.current.prods.has(String(prodRaw.id));
@@ -13851,6 +13945,9 @@ function App() {
       else addPendingStock(prodRaw.id, _stock);
     }
     if (_cost !== undefined) apiCall('cost/set', { token: session.token, items: [{ id: String(prodRaw.id), cost: _cost }] }).then(costsSaved).catch(e => setSyncMsg('✕ No se guardó el costo (' + ((e && e.message) || 'error') + ').'));
+    if (_sup !== undefined) apiCall('cost/set', { token: session.token, items: [{ id: String(prodRaw.id), code: _sup }] })
+      .then(() => { if (_supCodes) { const n = { ..._supCodes }; if (_sup) n[String(prodRaw.id)] = _sup; else delete n[String(prodRaw.id)]; _supCodes = n; } })
+      .catch(e => setSyncMsg('✕ No se guardó el código del proveedor (' + ((e && e.message) || 'error') + ').'));
     // Código de producto: se conserva el que ya tiene (aunque cambie de categoría); una pieza
     // nueva recibe el siguiente número libre de su categoría (máximo existente + 1, nunca reusado).
     let prodData = prodRaw;
