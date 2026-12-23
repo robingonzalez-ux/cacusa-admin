@@ -1490,7 +1490,7 @@ function ImageEditor({ imgSrc, focalX, focalY, zoom, onChange, adjust = true, ch
 const DUP_HIGH = 0.66, DUP_MEDIUM = 0.50, DUP_SAME = 0.93;
 async function dupCandidates(q, items) {
   if (!q.piece || !(await preparePieceItems(items).catch(() => false))) return rankCatalog(q, items, null, 'Todas', 3);
-  const r = rankPiece(q.piece, items, Infinity), byId = new Map(r.map(x => [String(x.p.id), x]));
+  const r = rankPiece(q.piece, items, Infinity, null, q.col), byId = new Map(r.map(x => [String(x.p.id), x]));
   for (const it of items) {
     const same = dot(q.emb, it.emb);
     if (same < DUP_SAME) continue;
@@ -1597,11 +1597,14 @@ function qualityText(issues) { return issues.map(x => x.msg).join(' · '); }
 // "¿ya existe?") + el resto × coseno de la foto entera (si alguna no tiene pieza aislada, solo la foto
 // entera). Si las fotos traen la hora de la toma (EXIF) y 2 fotos son seguidas y con ≤ BATCH_TIME_GAP
 // segundos de diferencia, + BATCH_TIME_BONUS (Robin toma las fotos de una pieza una tras otra).
+// Dos joyas de colores distintos (colorGap ≥ 0,5) nunca se juntan, aunque las fotos sean seguidas: una
+// pulsera negra y una roja son 2 piezas (23 dic). Se separan 2 de 142 pares reales de la misma pieza (PU012).
 // Grupos por enlace completo (el par MENOS parecido de 2 grupos tiene que pasar BATCH_LINK: evita
 // cadenas de piezas distintas sobre el mismo mantel). Calibrado con las 30 fotos reales del taller
 // (15 piezas × 2, frente y otro ángulo; NO están en el repo): ver README "Ingreso por lote".
 const BATCH_LINK = 0.38, BATCH_PIECE_W = 0.3, BATCH_TIME_BONUS = 0.3, BATCH_TIME_GAP = 90;
 function batchPairSim(a, b) {
+  if (colorGap(a.col, b.col) >= 0.5) return -1;
   const full = dot(a.emb, b.emb);
   if (a.piece && b.piece && a.pieceOk !== false && b.pieceOk !== false) return BATCH_PIECE_W * dot(a.piece, b.piece) + (1 - BATCH_PIECE_W) * full;
   return full;
@@ -1832,7 +1835,7 @@ function referencePrice(p, products, pieceItems) {
     const me = pieceItems.find(it => String(it.p.id) === id);
     const v = me && me.piece && me.piece.anchor;
     if (v) {
-      const close = rankPiece(v, pieceItems.filter(it => String(it.p.id) !== id), 7).filter(x => x.score >= SUGGEST_MIN);
+      const close = rankPiece(v, pieceItems.filter(it => String(it.p.id) !== id), 7, null, me.piece.anchorCol).filter(x => x.score >= SUGGEST_MIN);
       const pr = close.map(x => Number(x.p.price)).filter(x => x > 0);
       if (pr.length >= 2) return { median: median(pr), n: pr.length, by: 'parecidas' };
     }
@@ -2108,7 +2111,7 @@ async function batchEmbedPhoto(eng, cv) {
   const q = { emb: r ? r.all : await embedPhoto(eng, cv, 'base'), embRef: r ? r.ref : null, color: colorDescriptor(cv), kind: eng.kind, cw: eng.cw, margin: eng.margin, pct: eng.pct };
   let box;
   if (pieceAvailable(eng)) {
-    try { const pc = await pieceCanvas(eng, cv); box = pc.box || null; if (pc.cv) { q.piece = (await embedV3Both(eng, pc.cv, null)).all; q.pieceOk = pc.ok; } } catch (e) { console.warn('lote, pieza:', e && e.message); }
+    try { const pc = await pieceCanvas(eng, cv); box = pc.box || null; if (pc.cv) { q.piece = (await embedV3Both(eng, pc.cv, null)).all; q.pieceOk = pc.ok; if (pc.ok) q.col = pieceColor(pc.cv); } } catch (e) { console.warn('lote, pieza:', e && e.message); }
   }
   return { q, quality: photoQualityCheck(cv, box) };
 }
@@ -2651,7 +2654,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
     const emb = r ? r.all : await embedPhoto(eng, img, 'base');
     const q = { emb, embRef: r ? r.ref : null, color: colorDescriptor(img), kind: eng.kind, cw: eng.cw, margin: eng.margin, pct: eng.pct };
     // Huella solo de la pieza (similitud sin el fondo; la usan "¿ya existe?" y "Sugerir datos").
-    if (pieceAvailable(eng)) { try { const pe = await embedPiece(eng, img); q.piece = pe.emb; q.pieceOk = pe.ok; } catch (e) { console.warn('pieza:', e && e.message); } }
+    if (pieceAvailable(eng)) { try { const pe = await embedPiece(eng, img); q.piece = pe.emb; q.pieceOk = pe.ok; q.col = pe.col; } catch (e) { console.warn('pieza:', e && e.message); } }
     photoQRef.current = { src, q, img };
     return photoQRef.current;
   };
@@ -2722,7 +2725,7 @@ function ProductModal({ product, onSave, onClose, token, categories, materials, 
       const items = cat.items.filter(it => String(it.p.id) !== String(product && product.id));
       const pq = /^(blob:|data:)/.test(imgPrev) ? await photoQuery(imgPrev) : null; // misma huella que "¿ya existe?"
       const q = pq ? pq.q : { emb: await embedPhoto(eng, img, 'base'), color: colorDescriptor(img), kind: eng.kind, cw: eng.cw, margin: eng.margin };
-      if (!q.piece && pieceAvailable(eng)) { try { q.piece = (await embedPiece(eng, img)).emb; } catch (_) {} }
+      if (!q.piece && pieceAvailable(eng)) { try { const pe = await embedPiece(eng, img); q.piece = pe.emb; q.col = pe.col; } catch (_) {} }
       if (q.piece) await preparePieceItems(cat.items).catch(() => false); // items es un filtro de cat.items: comparten it.piece
       const core = await suggestCore({ img, q, items, cats, mats, token, onPhase: setSugPhase });
       const { sug, close, hasClose, ai, catAi, matAi, category, material } = core;
@@ -5289,7 +5292,12 @@ async function embedQueryPhoto(dataUrl, opts) {
   const img = await loadImg(dataUrl, false);
   const box = opts && Array.isArray(opts.box) ? opts.box : null;
   const base = { color: colorDescriptor(img), kind: eng.kind, ver: eng.ver, cw: eng.cw, margin: eng.margin, pct: eng.pct, box };
-  if (eng.kind === 'v3') { const r3 = await embedV3Both(eng, img, box); return { ...base, emb: r3.all, embRef: r3.ref }; }
+  if (eng.kind === 'v3') {
+    const r3 = await embedV3Both(eng, img, box); let col = null;
+    // Color de la joya (sin el fondo ni la mano); si no se puede aislar, se identifica como antes.
+    if (pieceAvailable(eng)) { try { const pc = await pieceCanvas(eng, box ? cropRect(img, box[0], box[1], box[2] - box[0], box[3] - box[1], 640) : img); if (pc.ok) col = pieceColor(pc.cv); } catch (e) { console.warn('color:', e && e.message); } }
+    return { ...base, emb: r3.all, embRef: r3.ref, col };
+  }
   if (eng.kind !== 'v2') return { ...base, emb: embedPhoto(eng, img, 'query', box) };
   const r = rawV2Both(eng, img, box);
   // emb: para buscar (5 vistas); embRef: para guardar como foto real (solo la pieza recortada).
@@ -5532,7 +5540,7 @@ function rankCatalog(query, items, refs, category, topN = 5) {
     let emb = dot(query.emb, it.emb);
     if (useRefs && refs) emb = Math.max(emb, learnedScore(query, refs, String(it.p.id)));
     for (const r of it.aug || []) emb = Math.max(emb, dot(query.emb, r) - margin);
-    const score = (1 - cw) * emb + cw * colorSim(query.color, it.color);
+    const score = (1 - cw) * emb + cw * colorSim(query.color, it.color) - colorPenalty(query.col, it.piece);
     out.push({ p: it.p, score, emb });
   }
   out.sort((a, b) => b.score - a.score);
@@ -5622,7 +5630,7 @@ const SUGGEST_WORDS = {
 function localProductSuggestion(q, items, opts) {
   const o = opts || {};
   // (28 nov) Con huella de pieza (q.piece e items con it.piece) se compara solo la pieza.
-  const ranked = q.piece && items.some(it => it.piece) ? rankPiece(q.piece, items, o.k || SUGGEST_K, o.learned) : rankCatalog(q, items, null, 'Todas', o.k || SUGGEST_K);
+  const ranked = q.piece && items.some(it => it.piece) ? rankPiece(q.piece, items, o.k || SUGGEST_K, o.learned, q.col) : rankCatalog(q, items, null, 'Todas', o.k || SUGGEST_K);
   if (!ranked.length) return null;
   const top = ranked[0].score, nb = ranked.map(r => ({ p: r.p, score: r.score, w: Math.exp((r.score - top) / 0.05) }));
   const cat = voteBy(nb, p => p.category), mat = voteBy(nb, p => p.material), col = voteBy(nb, p => p.color);
@@ -5906,11 +5914,51 @@ async function pieceCanvas(eng, img) {
   const sx = (BR[2] - BR[0]) / W, sy = (BR[3] - BR[1]) / H;
   return { cv: out, ok: !(e.frac > P.compact && e.touch >= 2), prop, box: [BR[0] + bx0 * sx, BR[1] + by0 * sy, BR[0] + bx1 * sx, BR[1] + by1 * sy] };
 }
-// Huella solo de la pieza: { emb (EMB_DIM), ok, prop }. emb null si no hubo nada saliente.
+// ── Color de la pieza (23 dic) ──
+// Las huellas reconocen la FORMA y casi no miran el color: una pulsera de hilo negra y una roja, o una de
+// ónix con malaquita verde y otra con ojo de tigre café, salían casi iguales. pieceColor cuenta, sobre la
+// pieza ya recortada (pieceCanvas), qué parte es de cada color claro de distinguir. Dorado, café, piel,
+// plateado y blanco NO se cuentan: se confunden con la mano, la mesa o la luz.
+const COLOR_FAMILIES = ['negro', 'rojo', 'amarillo', 'verde', 'celeste', 'azul', 'morado', 'rosa'];
+const COLOR_PEN = 0.3, COLOR_MIN = 0.03; // resta máxima al parecido; parte mínima de la pieza con color claro
+function pieceColor(cv) {
+  if (!cv) return null;
+  const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data, f = new Array(COLOR_FAMILIES.length).fill(0); let fg = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i] / 255, g = d[i + 1] / 255, b = d[i + 2] / 255, mx = Math.max(r, g, b), c = mx - Math.min(r, g, b), s = mx ? c / mx : 0;
+    if (mx > 0.85 && s < 0.14) continue; // fondo
+    fg++;
+    if (mx < 0.27 && (s < 0.45 || mx < 0.14)) { f[0]++; continue; }
+    if (s <= 0.25) continue;
+    let h = mx === r ? ((g - b) / c) % 6 : mx === g ? (b - r) / c + 2 : (r - g) / c + 4; h = (h * 60 + 360) % 360;
+    if (h < 9 || h >= 345) { if (s > 0.6 && mx > 0.25) f[1]++; }
+    else if (h >= 48 && h < 66) { if (s > 0.75 && mx > 0.7) f[2]++; }
+    else if (h >= 255 && h < 300) f[6]++;
+    else if (s > 0.3) { if (h >= 80 && h < 165) f[3]++; else if (h >= 165 && h < 200) f[4]++; else if (h >= 200 && h < 255) f[5]++; else if (h >= 300) f[7]++; }
+  }
+  return f.map(x => Math.round(x / (fg || 1) * 1e4) / 1e4);
+}
+// 0 = mismos colores (o no se puede saber) … 1 = colores distintos. Un color de acento (piedras de color
+// entre cuentas negras) que está en una y falta en la otra cuenta como distinto (0,6).
+function colorGap(a, b) {
+  if (!a || !b) return 0;
+  let sa = 0, sb = 0; for (let k = 0; k < a.length; k++) { sa += a[k]; sb += b[k]; }
+  if (Math.min(sa, sb) < COLOR_MIN) return 0;
+  let same = 0, accent = false;
+  for (let k = 0; k < a.length; k++) { const p = a[k] / sa, q = b[k] / sb; same += Math.min(p, q); if (k > 0 && Math.max(p, q) >= 0.08 && Math.min(p, q) < 0.01) accent = true; }
+  return Math.max(1 - same, accent ? 0.6 : 0);
+}
+// Resta por color de una foto contra un producto: la menor con cualquiera de sus fotos (0 si no se sabe).
+function colorPenalty(col, piece) {
+  const cols = (piece && piece.cols) || [];
+  if (!col || !cols.length) return 0;
+  return COLOR_PEN * Math.min(...cols.map(c => colorGap(col, c)));
+}
+// Huella solo de la pieza: { emb (EMB_DIM), ok, prop, col }. emb null si no hubo nada saliente.
 async function embedPiece(eng, img) {
   const pc = await pieceCanvas(eng, img);
-  if (!pc.cv) return { emb: null, ok: false, prop: false };
-  return { emb: (await embedV3Both(eng, pc.cv, null)).all, ok: pc.ok, prop: pc.prop };
+  if (!pc.cv) return { emb: null, ok: false, prop: false, col: null };
+  return { emb: (await embedV3Both(eng, pc.cv, null)).all, ok: pc.ok, prop: pc.prop, col: pc.ok ? pieceColor(pc.cv) : null };
 }
 // Huellas de pieza precalculadas (models/catalog-refs-v3-piece.json + .bin): Map "id|url" → { emb, ok }.
 let _pieceRefsPromise = null;
@@ -5928,7 +5976,7 @@ function loadStaticPieceRefs(eng) {
       if (e.offset == null) { map.set(String(id) + '|' + e.url, { emb: null, ok: false }); continue; }
       if (!(e.offset >= 0) || (e.offset + 1) * idx.dim > i8.length) continue;
       const v = new Float32Array(EMB_DIM); v.set(l2norm(Float32Array.from(i8.subarray(e.offset * idx.dim, (e.offset + 1) * idx.dim))));
-      map.set(String(id) + '|' + e.url, { emb: v, ok: e.ok !== false });
+      map.set(String(id) + '|' + e.url, { emb: v, ok: e.ok !== false, col: Array.isArray(e.col) ? e.col : undefined });
     }
     return map;
   })().catch(e => { console.warn('huellas de pieza precalculadas:', e && e.message); _pieceRefsPromise = null; return null; });
@@ -5951,20 +5999,22 @@ function preparePieceItems(items, onProgress, opts) {
     const st = await loadStaticPieceRefs(eng), db = await embDb();
     let done = 0;
     for (const it of items) {
-      const id = String(it.p.id), urls = it.refUrls || [], refs = []; let anchor = null;
+      const id = String(it.p.id), urls = it.refUrls || [], refs = [], cols = []; let anchor = null, anchorCol = null;
       for (const url of urls) {
         const key = 'piece|' + PIECE_VER + '|' + eng.ver + '|' + url;
         let r = _pieceMem.get(key) || (st && st.get(id + '|' + url)) || null;
         if (!r) { const c = await embDbGet(db, key); if (c && (c.emb === null || (c.emb && c.emb.length === EMB_DIM))) r = c; }
+        // Guardada antes de que existiera el color (23 dic): se agrega sin recalcular la huella.
+        if (r && r.emb && r.ok && r.col === undefined && !cachedOnly) { try { r = { ...r, col: pieceColor((await pieceCanvas(eng, await loadCatalogImg(url))).cv) }; await embDbPut(db, key, r); } catch (_) {} }
         if (!r && cachedOnly) continue;
         if (!r) {
-          try { const img = await loadCatalogImg(url); const e = await embedPiece(eng, img); r = { emb: e.emb, ok: e.ok }; await embDbPut(db, key, r); }
+          try { const img = await loadCatalogImg(url); const e = await embedPiece(eng, img); r = { emb: e.emb, ok: e.ok, col: e.col }; await embDbPut(db, key, r); }
           catch (e) { console.warn('pieza: foto no utilizable', url, e && e.message); continue; }
         }
         _pieceMem.set(key, r);
-        if (r.ok && r.emb) { refs.push(r.emb); if (url === it.anchorUrl) anchor = r.emb; }
+        if (r.ok && r.emb) { refs.push(r.emb); if (r.col) cols.push(r.col); if (url === it.anchorUrl) { anchor = r.emb; anchorCol = r.col || null; } }
       }
-      it.piece = { anchor, refs };
+      it.piece = { anchor, refs, cols, anchorCol };
       if (onProgress) onProgress(++done, items.length);
     }
     return true;
@@ -5975,15 +6025,16 @@ function preparePieceItems(items, onProgress, opts) {
   return pr;
 }
 // Similitud de una huella de pieza con un producto = la mejor con sus fotos de referencia.
-// → [{ p, score, same }] ordenado (solo productos con pieza aislada). Sin color (es de la foto entera).
+// → [{ p, score, same }] ordenado (solo productos con pieza aislada). col: color de la pieza de la foto (pieceColor).
 // learned (opcional): Map id → huellas de pieza de las fotos reales aprendidas (learnedPieces).
-function rankPiece(qPiece, items, topN = 5, learned = null) {
+function rankPiece(qPiece, items, topN = 5, learned = null, col = null) {
   const out = [];
   for (const it of items) {
     const extra = learned && learned.get(String(it.p.id));
     const refs = [...(it.piece ? it.piece.refs : []), ...(extra || [])];
     if (!qPiece || !refs.length) continue;
     let s = -2; for (const r of refs) s = Math.max(s, dot(qPiece, r));
+    s -= colorPenalty(col, it.piece);
     out.push({ p: it.p, score: s, emb: s });
   }
   out.sort((a, b) => b.score - a.score);
@@ -5998,14 +6049,14 @@ function pieceVectors(items) {
 // Gemelas con la huella de pieza (28 nov): coseno entre las huellas de pieza de las fotos ancla.
 // Una pieza sin pieza aislada no tiene gemela ni es gemela de nadie.
 function computeTwinsPiece(items, ver) {
-  const sig = PIECE_VER + '|' + ver + '|' + items.map(it => it.p.id + ':' + (it.anchorUrl || '').slice(-40) + (it.piece && it.piece.anchor ? '' : '-')).join(',');
+  const sig = PIECE_VER + '|color|' + ver + '|' + items.map(it => it.p.id + ':' + (it.anchorUrl || '').slice(-40) + (it.piece && it.piece.anchor ? (it.piece.anchorCol ? 'c' : '') : '-')).join(',');
   const key = 'twins|' + strHash(sig).toString(36) + '|' + items.length;
   if (_twinMem.has(key)) return _twinMem.get(key);
   const best = new Map();
   for (let a = 0; a < items.length; a++) for (let b = a + 1; b < items.length; b++) {
     const va = items[a].piece && items[a].piece.anchor, vb = items[b].piece && items[b].piece.anchor;
     if (!va || !vb) continue;
-    const s = dot(va, vb), ia = String(items[a].p.id), ib = String(items[b].p.id);
+    const s = dot(va, vb) - COLOR_PEN * colorGap(items[a].piece.anchorCol, items[b].piece.anchorCol), ia = String(items[a].p.id), ib = String(items[b].p.id);
     if (!best.has(ia) || s > best.get(ia).sim) best.set(ia, { id: ib, sim: s });
     if (!best.has(ib) || s > best.get(ib).sim) best.set(ib, { id: ia, sim: s });
   }
@@ -6811,6 +6862,7 @@ function AddPieceModal({ order, token, photo, products, categories, stock, onRet
       for (const sh of shots) qs.push(await shotQuery(sh, times));
       if (times.length) msRef.current = times.reduce((a, b) => a + b, 0) / times.length;
       queryRef.current = { keys: shots.map(shotKey), qs };
+      await preparePieceItems(catalog.items, null, { cachedOnly: true }).catch(() => false); // colores de cada pieza (precalculados)
       const fused = rankCatalogMulti(qs, catalog.items, refsRef.current, cat, Infinity);
       const unsure = fused.length > 1 && fused[0].score - fused[1].score < DOUBT_MARGIN;
       setDoubt(unsure && shots.length < 3);

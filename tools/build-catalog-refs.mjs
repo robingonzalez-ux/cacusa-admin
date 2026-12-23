@@ -339,7 +339,7 @@ for (const f of ['recog-v3.json', 'recog-v3-proj-dino.bin', 'catalog-refs-v3.bin
 // embedPiece del panel (u2netp + recorte + fondo blanco + huella v3). Una foto sin pieza aislable
 // (ok = false) queda en el índice sin vector. Caché local por foto (url + hash) y versión.
 {
-  const CACHEP = path.join(ADMIN_DIR, 'tools', '.cache', `piece-${PIECE_VER}-${SPEC3.emb}-${segSha.slice(0, 12)}.json`);
+  const CACHEP = path.join(ADMIN_DIR, 'tools', '.cache', `piececol-${PIECE_VER}-${SPEC3.emb}-${segSha.slice(0, 12)}.json`);
   let cacheP = {}; try { cacheP = JSON.parse(fs.readFileSync(CACHEP, 'utf8')); } catch (_) {}
   let rpp = null;
   const prodPhotos = photos.filter(p => p.id);
@@ -351,7 +351,7 @@ for (const f of ['recog-v3.json', 'recog-v3-proj-dino.bin', 'catalog-refs-v3.bin
         const eng = await loadRecognitionModel();
         if (!pieceAvailable(eng)) throw new Error('el motor cargado no tiene huella de pieza (' + eng.kind + ')');
         const r = await embedPiece(eng, await loadImg(src, false));
-        return { ok: r.ok, prop: r.prop, emb: r.emb ? __b64f32(r.emb.subarray(0, eng.dino.proj.dOut + eng.proj.dOut)) : null };
+        return { ok: r.ok, prop: r.prop, col: r.col, emb: r.emb ? __b64f32(r.emb.subarray(0, eng.dino.proj.dOut + eng.proj.dOut)) : null };
       }, rpp.localUrl(p.url));
     }
     process.stdout.write(`\r  5/5 pieza: ${i + 1}/${prodPhotos.length} fotos · ${secs()}   `);
@@ -361,6 +361,7 @@ for (const f of ['recog-v3.json', 'recog-v3-proj-dino.bin', 'catalog-refs-v3.bin
   const chunksP = [], indexP = {}; let offP = 0, nOk = 0;
   for (const p of prodPhotos) {
     const c = cacheP[`${p.url}|${p.sha}`], e = { url: p.url, sha256: p.sha, ok: !!(c && c.ok), prop: !!(c && c.prop), offset: null };
+    if (c && c.ok && c.col) e.col = c.col; // color de la pieza (pieceColor)
     if (c && c.ok && c.emb) { const v = f32of(c.emb); if (v.length !== dim3) throw new Error('dimensión inesperada de la huella de pieza'); chunksP.push(Buffer.from(q8(v).buffer)); e.offset = offP++; nOk++; }
     (indexP[p.id] ||= []).push(e);
   }

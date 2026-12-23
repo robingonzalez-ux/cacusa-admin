@@ -240,6 +240,31 @@ esa pieza y cierra sin crear el producto. Nunca suma solo; al editar no se revis
 | alto ≥ 0,55 | 39 % / 53 % | 39 % / 57 % | 0 % | 1 % (precisión 99 %) |
 | medio ≥ 0,40 | 73 % / 67 % | 74 % / 83 % | 0 % | 20 % (precisión 77 %) |
 
+### Color de la pieza (23 dic)
+
+Las huellas reconocen la forma y casi no miran el color: las pulseras negras y rojas del mismo tejido, o
+las de ónix con piedras de distinto color, se confundían. `pieceColor` mide sobre la pieza recortada qué
+parte es negra, roja, amarilla, verde, celeste, azul, morada o rosa (dorado, café, piel, plateado y blanco
+no se cuentan: se confunden con la mano, la mesa o la luz) y `colorGap` compara 2 piezas (0 iguales, 1
+distintas; un color de acento que falta en una = 0,6). Se resta hasta `COLOR_PEN` = 0,3 al parecido en
+"¿ya existe?", Sugerir datos, gemelas e identificador; en el lote, 2 fotos con `colorGap` ≥ 0,5 nunca
+se juntan (ni con el bono por hora). Los colores del catálogo van en
+`models/catalog-refs-v3-piece.json` (`col`).
+
+Medido con el catálogo (118 productos) y 44 fotos de prueba sintéticas de PU017–PU038:
+
+| | antes | ahora |
+|---|---|---|
+| pares de color distinto con parecido ≥ 0,50 / ≥ 0,66 | 40 / 14 | 12 / 0 |
+| lote: grupos que mezclan colores distintos | 2 | 0 |
+| lote: pares de color distinto por encima de `BATCH_LINK` (de 924) | 182 | 0 |
+| identificador, 1er puesto (44 fotos) | 43 | 43 |
+| pares de fotos de la misma pieza que el lote separa por color (de 142) | – | 2 (PU012) |
+
+Límites: diseños distintos del **mismo** color (varias negras tejidas) todavía se pueden juntar en el lote;
+café y dorado no se distinguen por color. Probado y descartado: juntar solo con la más parecida
+(parte más piezas de las que arregla) y, en el lote, solo restar 0,3 (PU019 verde y PU023 café seguían juntas).
+
 ### Similitud solo de la pieza (28 nov)
 
 Robin vio que las funciones que comparan productos entre sí juntaban piezas por el **fondo**: los 8
