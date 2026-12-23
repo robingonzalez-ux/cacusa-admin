@@ -3979,12 +3979,16 @@ const INTL_TEST_COUNTRIES = (() => {
   return iso.map(c => [c, (dn && dn.of(c)) || c]).sort((a, b) => a[1].localeCompare(b[1], 'es'));
 })();
 function IntlTestDialog({ token, mobile, onClose }) {
-  const [cc, setCc] = React.useState('MX');
+  const [cc, setCc] = React.useState('IT');
+  // 23 dic: impuestos de importación (USPS Delivered Duty Paid), solo diagnóstico.
+  const [val, setVal] = React.useState('70');
+  const [city, setCity] = React.useState('');
+  const [orig, setOrig] = React.useState('');
   const [st, setSt] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const run = async () => {
     setBusy(true); setSt(null);
-    try { setSt(await apiCall('usps/intl-test', { token, country: cc })); }
+    try { setSt(await apiCall('usps/intl-test', { token, country: cc, duties: true, value: Number(String(val).replace(',', '.')) || 0, city: city.trim(), origin: orig, hs: '711719' })); }
     catch (e) { setSt({ ok: false, error: (e && e.message) || 'No se pudo consultar.' }); }
     finally { setBusy(false); }
   };
@@ -3995,13 +3999,39 @@ function IntlTestDialog({ token, mobile, onClose }) {
         <select id="intlTestCc" value={cc} onChange={e => setCc(e.target.value)} style={{ minHeight: 44, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 14 }}>
           {INTL_TEST_COUNTRIES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
-        <button type="button" onClick={run} disabled={busy} data-testid="intlTestRun" style={{ ...PK_BTN, flex: 1, width: 'auto', background: '#C0336E', color: 'white', opacity: busy ? .7 : 1 }}>{busy ? 'Consultando…' : 'Probar'}</button>
       </div>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 10 }}>
+        {[['intlTestVal', 'Valor de las piezas ($)', val, setVal, 'decimal'], ['intlTestCity', 'Ciudad (opcional)', city, setCity, 'text']].map(([id, l, v, set, mode]) => (
+          <label key={id} htmlFor={id} style={{ fontSize: 12.5, fontWeight: 700, color: '#3D2E45', minWidth: 0 }}>{l}
+            <input id={id} value={v} inputMode={mode} maxLength={28} onChange={e => set(e.target.value)} style={{ display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 44, marginTop: 4, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 16 }} />
+          </label>))}
+        <label htmlFor="intlTestOrig" style={{ gridColumn: '1 / -1', fontSize: 12.5, fontWeight: 700, color: '#3D2E45' }}>País donde se fabricaron las piezas
+          <select id="intlTestOrig" value={orig} onChange={e => setOrig(e.target.value)} style={{ display: 'block', width: '100%', minHeight: 44, marginTop: 4, padding: '0 10px', borderRadius: 10, border: '1.5px solid #E5DCE8', fontSize: 16, background: 'white' }}>
+            {[['', 'No indicar'], ['US', 'Estados Unidos'], ['EC', 'Ecuador'], ['CN', 'China'], ['CO', 'Colombia'], ['MX', 'México'], ['IT', 'Italia'], ['BR', 'Brasil'], ['IN', 'India'], ['TR', 'Turquía']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+      </div>
+      <button type="button" onClick={run} disabled={busy} data-testid="intlTestRun" style={{ ...PK_BTN, marginTop: 10, background: '#C0336E', color: 'white', opacity: busy ? .7 : 1 }}>{busy ? 'Consultando…' : 'Probar'}</button>
+      <p style={{ margin: '8px 0 0', fontSize: 12, color: '#6B5E73', lineHeight: 1.45 }}>Solo consulta: no compra nada ni cambia lo que cobra la tienda.</p>
       {st && (
         <div role="status" aria-live="polite" data-testid="intlTestOut" style={{ marginTop: 10, fontSize: 12.5, lineHeight: 1.55, color: st.ok ? '#166534' : '#B91C1C', overflowWrap: 'anywhere' }}>
           {st.ok
             ? <div>✓ USPS cotizó: {st.elegido.servicio} · ${st.elegido.precio}</div>
             : <div>✕ No cotizó{st.status ? ` (USPS respondió ${st.status})` : ''}. {st.error || ''}</div>}
+          {st.impuestos && (
+            <div data-testid="intlTestTax" style={{ margin: '8px 0', padding: 10, borderRadius: 10, background: '#F7F3F8', color: '#3D2E45' }}>
+              <strong>Impuestos de importación</strong> · pago anticipado {st.impuestos.regla}
+              {st.impuestos.total ? <>
+                {[['Envío', st.impuestos.envio], ['Aranceles', st.impuestos.aranceles], ['IVA / impuestos', st.impuestos.iva], ['Gestión', st.impuestos.gestion], ['Total de impuestos', st.impuestos.impuestos], ['Envío + impuestos', st.impuestos.total]].map(([l, v], i) => (
+                  <div key={l} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontWeight: i > 3 ? 800 : 400 }}><span>{l}</span><span>${v}</span></div>))}
+                <div style={{ fontSize: 11.5, marginTop: 4 }}>Cotizado {st.impuestos.como}.</div>
+              </> : <div style={{ color: '#B91C1C' }}>✕ {st.impuestos.error}</div>}
+              {(st.impuestos.intentos || []).filter(x => x.respuesta).map(x => (
+                <details key={x.como} style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', fontWeight: 700 }}>Respuesta de USPS {x.como} ({x.status || 'sin conexión'})</summary>
+                  <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 200, overflowY: 'auto', fontSize: 11 }}>{x.respuesta}</pre></details>))}
+            </div>
+          )}
+          {st.ok && !st.impuestos && <div style={{ color: '#92400E' }}>Para ver los impuestos falta pegar el worker nuevo de cacusa-admin.</div>}
           {Array.isArray(st.opciones) && st.opciones.length > 0 && <div style={{ color: '#3D2E45' }}>Opciones: {st.opciones.map(o => `${o.servicio} $${o.precio}`).join(' · ')}</div>}
           {st.respuesta && <pre style={{ whiteSpace: 'pre-wrap', background: '#FEF2F2', padding: 8, borderRadius: 8, maxHeight: 200, overflowY: 'auto', fontSize: 11 }}>{st.respuesta}</pre>}
           {Array.isArray(st.resumen) && st.resumen.length > 0 && (
