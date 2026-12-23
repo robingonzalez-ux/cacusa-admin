@@ -255,7 +255,7 @@ Medido con el catálogo (118 productos) y 44 fotos de prueba sintéticas de PU01
 
 | | antes | ahora |
 |---|---|---|
-| pares de color distinto con parecido ≥ 0,50 / ≥ 0,66 | 40 / 14 | 12 / 0 |
+| pares de color distinto con parecido ≥ 0,50 / ≥ 0,66 | 40 / 14 | 18 / 1 |
 | lote: grupos que mezclan colores distintos | 2 | 0 |
 | lote: pares de color distinto por encima de `BATCH_LINK` (de 924) | 182 | 0 |
 | identificador, 1er puesto (44 fotos) | 43 | 43 |
@@ -266,6 +266,24 @@ Medido con el catálogo (118 productos) y 44 fotos de prueba sintéticas de PU01
 fotos de producto de PU017–PU038 pasan de 6 grupos a 22 (exacto); con la foto principal de todo el catálogo,
 los grupos mezclados bajan de 19 a 10. Costo: separa 3 pares reales de la misma pieza en otro ángulo (AN002,
 AN019, AN033), que se unen a mano.
+
+**Corrección del mismo día.** Medido con TODO el catálogo (140 fotos simuladas, no solo PU017–PU038), la primera
+versión bajaba el identificador de 133 a 126: un cojín, cartón o amatista dentro del recorte cambiaba el color.
+Ahora hace falta 15 % de la pieza con color claro (`COLOR_MIN`; el lote sigue con 0,03) y el identificador resta
+como máximo 0,1 (`COLOR_PEN_FULL`). Regla: medir siempre con el catálogo completo.
+
+**Joya sin fondo cuando duda** (`PIECE_DOUBT`, `pieceBonus`, `addQueryPiece`): si el 1ro y el 2do quedan a menos de
+0,12 se suma la huella solo de la joya, contra el catálogo y contra las fotos enseñadas (ya la guardaban).
+
+| 1er puesto | sin color | 1ra versión | ahora |
+|---|---|---|---|
+| fotos simuladas de taller, 118 productos (140) | 133 | 126 | 133 |
+| productos conocidos solo por una foto de mesa (44) | 27 | 30 | 32 |
+| foto puesta/otro ángulo contra las demás fotos del producto (70) | 29 | 29 | 30 |
+
+"¿Ya existe?" (el correcto 1ro, de 139): 102 → 109. Probado y descartado: mezcla fija foto entera + joya (gana en
+fotos reales, pierde en las simuladas). Sin fotos reales del taller etiquetadas no se puede medir más: conviene
+juntar ~30 con su código.
 
 Límites: en fotos de mesa o puestas (fondo no liso) diseños parecidos del mismo color todavía se pueden juntar;
 café y dorado no se distinguen por color. Probado y descartado: juntar solo con la más parecida

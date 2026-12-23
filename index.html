@@ -1606,9 +1606,9 @@ function qualityText(issues) { return issues.map(x => x.msg).join(' · '); }
 // cadenas de piezas distintas sobre el mismo mantel). Calibrado con las 30 fotos reales del taller
 // (15 piezas × 2, frente y otro ángulo; NO están en el repo): ver README "Ingreso por lote".
 const BATCH_LINK = 0.38, BATCH_PIECE_W = 0.3, BATCH_TIME_BONUS = 0.3, BATCH_TIME_GAP = 90;
-const BATCH_CLEAN = 0.85, BATCH_CLEAN_SAME = 0.88;
+const BATCH_CLEAN = 0.85, BATCH_CLEAN_SAME = 0.88, BATCH_COLOR_MIN = 0.03;
 function batchPairSim(a, b) {
-  if (colorGap(a.col, b.col) >= 0.5) return -1;
+  if (colorGap(a.col, b.col, BATCH_COLOR_MIN) >= 0.5) return -1;
   if (a.piece && b.piece && a.pieceOk && b.pieceOk && Math.min(a.bu || 0, b.bu || 0) >= BATCH_CLEAN && dot(a.piece, b.piece) < BATCH_CLEAN_SAME) return -1;
   const full = dot(a.emb, b.emb);
   if (a.piece && b.piece && a.pieceOk !== false && b.pieceOk !== false) return BATCH_PIECE_W * dot(a.piece, b.piece) + (1 - BATCH_PIECE_W) * full;
@@ -5298,10 +5298,10 @@ async function embedQueryPhoto(dataUrl, opts) {
   const box = opts && Array.isArray(opts.box) ? opts.box : null;
   const base = { color: colorDescriptor(img), kind: eng.kind, ver: eng.ver, cw: eng.cw, margin: eng.margin, pct: eng.pct, box };
   if (eng.kind === 'v3') {
-    const r3 = await embedV3Both(eng, img, box); let col = null;
+    const r3 = await embedV3Both(eng, img, box); let col = null, pieceCv = null;
     // Color de la joya (sin el fondo ni la mano); si no se puede aislar, se identifica como antes.
-    if (pieceAvailable(eng)) { try { const pc = await pieceCanvas(eng, box ? cropRect(img, box[0], box[1], box[2] - box[0], box[3] - box[1], 640) : img); if (pc.ok) col = pieceColor(pc.cv); } catch (e) { console.warn('color:', e && e.message); } }
-    return { ...base, emb: r3.all, embRef: r3.ref, col };
+    if (pieceAvailable(eng)) { try { const pc = await pieceCanvas(eng, box ? cropRect(img, box[0], box[1], box[2] - box[0], box[3] - box[1], 640) : img); if (pc.ok) { col = pieceColor(pc.cv); pieceCv = pc.cv; } } catch (e) { console.warn('color:', e && e.message); } }
+    return { ...base, emb: r3.all, embRef: r3.ref, col, pieceCv };
   }
   if (eng.kind !== 'v2') return { ...base, emb: embedPhoto(eng, img, 'query', box) };
   const r = rawV2Both(eng, img, box);
@@ -5535,6 +5535,22 @@ function friendlyPct(score, pct) { const [lo, span] = pct || [0.35, 0.55]; retur
 // sintéticas: se les pide un poco más para ganar; medido con tools/eval-catalog-refs.mjs).
 // Las referencias aprendidas solo se usan con huellas de la versión actual (v2): en el modo de
 // respaldo v1 se ignoran.
+// (23 dic) Cuando el identificador duda (identify: 1ro y 2do a menos de PIECE_DOUBT) se calcula además la
+// huella SOLO DE LA JOYA de cada foto (addQueryPiece) y suma hasta ~0,2 a los productos cuya joya se parece,
+// también contra las fotos enseñadas (que ya la guardan): el mantel o la mano repetidos dejan de pesar.
+const PIECE_DOUBT = 0.12, PIECE_BONUS = 0.3, PIECE_BONUS_FROM = 0.3;
+function pieceBonus(query, it, refs) {
+  if (!query.piece) return 0;
+  const taught = refs && refs.pieces && refs.pieces.get(String(it.p.id));
+  let s = 0; for (const v of [...(it.piece ? it.piece.refs : []), ...(taught || [])]) s = Math.max(s, dot(query.piece, v));
+  return PIECE_BONUS * Math.max(0, s - PIECE_BONUS_FROM);
+}
+async function addQueryPiece(q) {
+  const cv = q.pieceCv; if (!cv) return;
+  q.pieceCv = null;
+  try { const eng = await loadRecognitionModel(); q.piece = (await embedV3Both(eng, cv, null)).all; q.pieceOk = true; }
+  catch (e) { console.warn('joya:', e && e.message); }
+}
 function rankCatalog(query, items, refs, category, topN = 5) {
   const catLc = category && category !== 'Todas' ? String(category).toLowerCase() : '';
   const cw = query.cw != null ? query.cw : COLOR_W, margin = query.margin != null ? query.margin : 0.03;
@@ -5545,7 +5561,7 @@ function rankCatalog(query, items, refs, category, topN = 5) {
     let emb = dot(query.emb, it.emb);
     if (useRefs && refs) emb = Math.max(emb, learnedScore(query, refs, String(it.p.id)));
     for (const r of it.aug || []) emb = Math.max(emb, dot(query.emb, r) - margin);
-    const score = (1 - cw) * emb + cw * colorSim(query.color, it.color) - colorPenalty(query.col, it.piece);
+    const score = (1 - cw) * emb + cw * colorSim(query.color, it.color) - colorPenalty(query.col, it.piece, COLOR_PEN_FULL) + pieceBonus(query, it, refs);
     out.push({ p: it.p, score, emb });
   }
   out.sort((a, b) => b.score - a.score);
@@ -5925,7 +5941,10 @@ async function pieceCanvas(eng, img) {
 // pieza ya recortada (pieceCanvas), qué parte es de cada color claro de distinguir. Dorado, café, piel,
 // plateado y blanco NO se cuentan: se confunden con la mano, la mesa o la luz.
 const COLOR_FAMILIES = ['negro', 'rojo', 'amarillo', 'verde', 'celeste', 'azul', 'morado', 'rosa'];
-const COLOR_PEN = 0.3, COLOR_MIN = 0.03; // resta máxima al parecido; parte mínima de la pieza con color claro
+// COLOR_MIN: parte mínima de la pieza con color claro para creerle (con 0,03 un cojín, cartón o amatista que
+// entra en el recorte cambiaba el color y bajaba el acierto en el catálogo completo: 133 → 126 de 140).
+// El lote usa BATCH_COLOR_MIN: ahí conviene separar de más. El identificador (foto entera) resta menos.
+const COLOR_PEN = 0.3, COLOR_MIN = 0.15, COLOR_PEN_FULL = 0.1;
 function pieceColor(cv) {
   if (!cv) return null;
   const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data, f = new Array(COLOR_FAMILIES.length).fill(0); let fg = 0;
@@ -5945,19 +5964,19 @@ function pieceColor(cv) {
 }
 // 0 = mismos colores (o no se puede saber) … 1 = colores distintos. Un color de acento (piedras de color
 // entre cuentas negras) que está en una y falta en la otra cuenta como distinto (0,6).
-function colorGap(a, b) {
+function colorGap(a, b, min = COLOR_MIN) {
   if (!a || !b) return 0;
   let sa = 0, sb = 0; for (let k = 0; k < a.length; k++) { sa += a[k]; sb += b[k]; }
-  if (Math.min(sa, sb) < COLOR_MIN) return 0;
+  if (Math.min(sa, sb) < min) return 0;
   let same = 0, accent = false;
   for (let k = 0; k < a.length; k++) { const p = a[k] / sa, q = b[k] / sb; same += Math.min(p, q); if (k > 0 && Math.max(p, q) >= 0.08 && Math.min(p, q) < 0.01) accent = true; }
   return Math.max(1 - same, accent ? 0.6 : 0);
 }
 // Resta por color de una foto contra un producto: la menor con cualquiera de sus fotos (0 si no se sabe).
-function colorPenalty(col, piece) {
+function colorPenalty(col, piece, pen = COLOR_PEN) {
   const cols = (piece && piece.cols) || [];
   if (!col || !cols.length) return 0;
-  return COLOR_PEN * Math.min(...cols.map(c => colorGap(col, c)));
+  return pen * Math.min(...cols.map(c => colorGap(col, c)));
 }
 // Huella solo de la pieza: { emb (EMB_DIM), ok, prop, col }. emb null si no hubo nada saliente.
 async function embedPiece(eng, img) {
@@ -6844,7 +6863,7 @@ function AddPieceModal({ order, token, photo, products, categories, stock, onRet
     })();
     prepRef.current.catch(e => { if (alive) setPrep({ phase: 'error', error: (e && e.message) || 'No se pudo preparar el reconocimiento.' }); });
     loadRefCounts(token, true).then(r => {
-      refsRef.current = prepareLearnedRefs((r && r.refs) || {}); // márgenes, fondo común y prototipo (v2.3)
+      refsRef.current = prepareLearnedRefs((r && r.refs) || {}); refsRef.current.pieces = learnedPieces((r && r.refs) || {}); // márgenes, fondo común y prototipo (v2.3)
     }).catch(e => console.warn('identify/refs:', e && e.message));
     return () => { alive = false; };
   }, [recogOn]);
@@ -6868,7 +6887,11 @@ function AddPieceModal({ order, token, photo, products, categories, stock, onRet
       if (times.length) msRef.current = times.reduce((a, b) => a + b, 0) / times.length;
       queryRef.current = { keys: shots.map(shotKey), qs };
       await preparePieceItems(catalog.items, null, { cachedOnly: true }).catch(() => false); // colores de cada pieza (precalculados)
-      const fused = rankCatalogMulti(qs, catalog.items, refsRef.current, cat, Infinity);
+      let fused = rankCatalogMulti(qs, catalog.items, refsRef.current, cat, Infinity);
+      if (fused.length > 1 && fused[0].score - fused[1].score < PIECE_DOUBT && qs.some(q => q.pieceCv)) {
+        for (const q of qs) await addQueryPiece(q);
+        fused = rankCatalogMulti(qs, catalog.items, refsRef.current, cat, Infinity);
+      }
       const unsure = fused.length > 1 && fused[0].score - fused[1].score < DOUBT_MARGIN;
       setDoubt(unsure && shots.length < 3);
       const ranked = stockTiebreak(fused, id => qtyOf(id)).slice(0, 5);
