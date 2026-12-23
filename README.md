@@ -261,7 +261,13 @@ Medido con el catálogo (118 productos) y 44 fotos de prueba sintéticas de PU01
 | identificador, 1er puesto (44 fotos) | 43 | 43 |
 | pares de fotos de la misma pieza que el lote separa por color (de 142) | – | 2 (PU012) |
 
-Límites: diseños distintos del **mismo** color (varias negras tejidas) todavía se pueden juntar en el lote;
+**Mismo color, distinto diseño (lote).** Si las 2 fotos son de producto (fondo liso, `borderUniformity` ≥
+`BATCH_CLEAN` 0,85) la joya tiene que ser casi idéntica (coseno de la pieza ≥ `BATCH_CLEAN_SAME` 0,88). Las 22
+fotos de producto de PU017–PU038 pasan de 6 grupos a 22 (exacto); con la foto principal de todo el catálogo,
+los grupos mezclados bajan de 19 a 10. Costo: separa 3 pares reales de la misma pieza en otro ángulo (AN002,
+AN019, AN033), que se unen a mano.
+
+Límites: en fotos de mesa o puestas (fondo no liso) diseños parecidos del mismo color todavía se pueden juntar;
 café y dorado no se distinguen por color. Probado y descartado: juntar solo con la más parecida
 (parte más piezas de las que arregla) y, en el lote, solo restar 0,3 (PU019 verde y PU023 café seguían juntas).
 

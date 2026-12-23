@@ -1599,12 +1599,17 @@ function qualityText(issues) { return issues.map(x => x.msg).join(' · '); }
 // segundos de diferencia, + BATCH_TIME_BONUS (Robin toma las fotos de una pieza una tras otra).
 // Dos joyas de colores distintos (colorGap ≥ 0,5) nunca se juntan, aunque las fotos sean seguidas: una
 // pulsera negra y una roja son 2 piezas (23 dic). Se separan 2 de 142 pares reales de la misma pieza (PU012).
+// Dos fotos de producto (fondo liso: borderUniformity ≥ BATCH_CLEAN) se parecen mucho solo por la plantilla:
+// ahí la joya tiene que ser casi idéntica (≥ BATCH_CLEAN_SAME) o son 2 diseños (varias pulseras negras).
+// Mejor separar de más ("Unir con otra pieza") que mezclar 2 productos. Pedido de Robin, 23 dic.
 // Grupos por enlace completo (el par MENOS parecido de 2 grupos tiene que pasar BATCH_LINK: evita
 // cadenas de piezas distintas sobre el mismo mantel). Calibrado con las 30 fotos reales del taller
 // (15 piezas × 2, frente y otro ángulo; NO están en el repo): ver README "Ingreso por lote".
 const BATCH_LINK = 0.38, BATCH_PIECE_W = 0.3, BATCH_TIME_BONUS = 0.3, BATCH_TIME_GAP = 90;
+const BATCH_CLEAN = 0.85, BATCH_CLEAN_SAME = 0.88;
 function batchPairSim(a, b) {
   if (colorGap(a.col, b.col) >= 0.5) return -1;
+  if (a.piece && b.piece && a.pieceOk && b.pieceOk && Math.min(a.bu || 0, b.bu || 0) >= BATCH_CLEAN && dot(a.piece, b.piece) < BATCH_CLEAN_SAME) return -1;
   const full = dot(a.emb, b.emb);
   if (a.piece && b.piece && a.pieceOk !== false && b.pieceOk !== false) return BATCH_PIECE_W * dot(a.piece, b.piece) + (1 - BATCH_PIECE_W) * full;
   return full;
@@ -2108,7 +2113,7 @@ const yieldUi = () => new Promise(r => setTimeout(r, 0));
 
 async function batchEmbedPhoto(eng, cv) {
   const r = eng.kind === 'v3' ? await embedV3Both(eng, cv, null) : null;
-  const q = { emb: r ? r.all : await embedPhoto(eng, cv, 'base'), embRef: r ? r.ref : null, color: colorDescriptor(cv), kind: eng.kind, cw: eng.cw, margin: eng.margin, pct: eng.pct };
+  const q = { emb: r ? r.all : await embedPhoto(eng, cv, 'base'), embRef: r ? r.ref : null, color: colorDescriptor(cv), bu: borderUniformity(cv), kind: eng.kind, cw: eng.cw, margin: eng.margin, pct: eng.pct };
   let box;
   if (pieceAvailable(eng)) {
     try { const pc = await pieceCanvas(eng, cv); box = pc.box || null; if (pc.cv) { q.piece = (await embedV3Both(eng, pc.cv, null)).all; q.pieceOk = pc.ok; if (pc.ok) q.col = pieceColor(pc.cv); } } catch (e) { console.warn('lote, pieza:', e && e.message); }
